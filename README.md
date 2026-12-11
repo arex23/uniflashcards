@@ -2,7 +2,32 @@
 
 UniFlashcards turns folders of university lecture slide PDFs into clean, locally editable Markdown (`.md`) flashcards and uploads them directly into **Anki** on **Linux**, **macOS**, and **Windows**. You can study in any language, review or tweak cards in your favorite text editor anytime, and re-sync your edits straight to Anki with one command.
 
+If you never used Anki for studying before, I'd advise you to look up the best settings for your use case and how to create an account.
+
+> [!WARNING]
+> This project is entirely vibecoded
+
 ---
+
+## Model choice
+
+The project is set up by default to use Gemini models, simply because Google AI Studio offers a free tier with limitations on the number of daily calls and tokens you can use.
+I think it's a good place to start experimenting from.
+
+A few quick observations on the models I tested:
+
+- gemini 4 hydrogen: outputs great cards, it's great at understanding the material and generates just the right amounts of cards: doesn't skip topics but also doesn't create one card for trivial examples and useless info
+- gemini 3.5 flash lite: I thought that given its cheap price, generous rate limits in free tier, and recent release date, this model would be fit for this relativelly easy task. Unfortunately, while the cards the model generated were all correct, compared to hydrogen it seemed like it was way too prone to skip over entire topics. I would not use this model simply out of the fear that it might overlook some important things you might need to memorize, but you can test it if you only want to use AI studio's free tier and know the original material very well already
+- XiaoMi MiMo v2.6 flash: requires a some credit balance for the API to work; it's slightly worse than hydrogen in the sense that it's not as good at skipping useless info, but I slightly corrected this behaviour through its prompt. It's also EXTREMELY cheap (~0.10$ for 400+ pdf pages, with thinking enabled), and it's both smarter and more recent than 3.5 flash lite
+
+In general, I'll stick with MiMo (thinking on) for a couple of reasons: its super low cost compared to its output quality, and the fact that its API work reliably.
+MiMo is the only one I tested but I'm sure DeepSeek, Qwen or Kimi are also good choices
+
+Unfortunately, Google has two main issues:
+- right now, the API tends to give a 503 error (their servers struggle to keep up with model request) for both free and paid tier (less often) users
+- to have a reliable output you need to use hydrogen (or likely 3.8 flash, which is going to cost as much as hydrogen from January onwards so no point in using it), which costs about 10x more than a chinese model
+
+If you prefer a closed source frontier lab model you're free to use your own key but I can't find a reason to choose those over cheaper chinese models which could cover an entire semester worth of slides with 0.50$ instead of 5$.
 
 ## Step-by-Step Setup
 
@@ -27,12 +52,15 @@ First, install **`uv`** (the Python tool manager) if you do not have it yet:
   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
   ```
 
-Next, clone or open the `uniflashcards` folder in your terminal and install the `uniflashcards` command globally:
+Next, download (clone) the repository, enter the `uniflashcards` folder, and install the `uniflashcards` command globally (works on Linux, macOS, and Windows):
 
 ```bash
+git clone https://github.com/arex23/uniflashcards.git
 cd uniflashcards
 uv tool install --editable .
 ```
+
+*(If `git` is not installed on your computer, you can also click **Code → Download ZIP** on [GitHub](https://github.com/arex23/uniflashcards), unzip it, open a terminal inside the extracted folder, and run `uv tool install --editable .`.)*
 
 > **Tip:** If your terminal says `uniflashcards: command not found` right after installing, run `uv tool update-shell`, then close and reopen your terminal.
 

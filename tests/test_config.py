@@ -474,6 +474,7 @@ def test_thinking_image_dpi_and_provider_rpm_precedence(tmp_path: Path) -> None:
         providers={
             "gemini": ProviderConfig(
                 model="gemini-3.5-flash-lite",
+                concurrency=1,
                 requests_per_minute=5,
             ),
             "mimo": ProviderConfig(
@@ -504,9 +505,20 @@ def test_thinking_image_dpi_and_provider_rpm_precedence(tmp_path: Path) -> None:
     assert resolved_default.provider.thinking is False
     assert resolved_default.provider.image_dpi == 96
 
-    # Provider RPM overrides general RPM
+    # Provider concurrency and RPM override general defaults
     resolved_gemini = resolve_run_config(loaded, paths, input_dir=slides, provider_name="gemini")
+    assert resolved_gemini.concurrency == 1
     assert resolved_gemini.requests_per_minute == 5
+
+    # CLI concurrency overrides provider concurrency
+    resolved_gemini_cli = resolve_run_config(
+        loaded,
+        paths,
+        input_dir=slides,
+        provider_name="gemini",
+        concurrency=2,
+    )
+    assert resolved_gemini_cli.concurrency == 2
 
     # Profile overrides provider thinking and image_dpi
     resolved_profile = resolve_run_config(loaded, paths, profile_name="stats")

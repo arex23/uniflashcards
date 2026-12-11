@@ -141,6 +141,7 @@ class ProviderConfig(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     image_dpi: int = Field(default=96, ge=50, le=400)
     thinking: bool = False
+    concurrency: int | None = Field(default=None, ge=1, le=32)
     requests_per_minute: int | None = Field(default=None, ge=0)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)
@@ -688,7 +689,15 @@ def resolve_run_config(
             else config.general.embed_visual_slides
         )
     )
-    resolved_concurrency = concurrency if concurrency is not None else config.general.concurrency
+    resolved_concurrency = (
+        concurrency
+        if concurrency is not None
+        else (
+            base_provider.concurrency
+            if base_provider.concurrency is not None
+            else config.general.concurrency
+        )
+    )
     if resolved_concurrency < 1:
         raise ConfigError("--concurrency must be >= 1.")
 
