@@ -173,3 +173,80 @@ class RunSummary(BaseModel):
             elapsed_seconds=elapsed_seconds,
             results=results,
         )
+
+
+class SyncFileStatus(str, Enum):
+    """Outcome status for a single Markdown file during an Anki sync."""
+
+    SYNCED = "synced"
+    UNCHANGED = "unchanged"
+    DRY_RUN = "dry_run"
+    FAILED = "failed"
+
+
+class SyncFileResult(BaseModel):
+    """Per-Markdown-file execution result produced by the Anki sync orchestrator."""
+
+    md_path: Path
+    deck: str = ""
+    status: SyncFileStatus
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    deleted: int = 0
+    media_uploaded: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
+    elapsed_seconds: float = 0.0
+
+
+class SyncSummary(BaseModel):
+    """Aggregated summary across all Markdown files in a sync invocation."""
+
+    total_files: int = 0
+    synced: int = 0
+    unchanged_files: int = 0
+    dry_run: int = 0
+    failed: int = 0
+    total_added: int = 0
+    total_updated: int = 0
+    total_unchanged: int = 0
+    total_deleted: int = 0
+    total_media_uploaded: int = 0
+    anki_launched: bool = False
+    ankiweb_synced: bool = False
+    offline_dry_run: bool = False
+    elapsed_seconds: float = 0.0
+    results: list[SyncFileResult] = Field(default_factory=list)
+
+    @classmethod
+    def from_results(
+        cls,
+        results: list[SyncFileResult],
+        elapsed_seconds: float,
+        *,
+        anki_launched: bool = False,
+        ankiweb_synced: bool = False,
+        offline_dry_run: bool = False,
+    ) -> SyncSummary:
+        synced = sum(1 for r in results if r.status == SyncFileStatus.SYNCED)
+        unchanged_files = sum(1 for r in results if r.status == SyncFileStatus.UNCHANGED)
+        dry_run = sum(1 for r in results if r.status == SyncFileStatus.DRY_RUN)
+        failed = sum(1 for r in results if r.status == SyncFileStatus.FAILED)
+        return cls(
+            total_files=len(results),
+            synced=synced,
+            unchanged_files=unchanged_files,
+            dry_run=dry_run,
+            failed=failed,
+            total_added=sum(r.added for r in results),
+            total_updated=sum(r.updated for r in results),
+            total_unchanged=sum(r.unchanged for r in results),
+            total_deleted=sum(r.deleted for r in results),
+            total_media_uploaded=sum(r.media_uploaded for r in results),
+            anki_launched=anki_launched,
+            ankiweb_synced=ankiweb_synced,
+            offline_dry_run=offline_dry_run,
+            elapsed_seconds=elapsed_seconds,
+            results=results,
+        )

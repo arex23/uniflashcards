@@ -86,16 +86,22 @@ class GeneralConfig(BaseModel):
 
     input_root: str = ""
     output_root: str = ""
-    obsidian_vault: str = ""
-    attachments_dir: str = "attachments/uniflashcards"
+    attachments_dir: str = "attachments"
     deck_mode: Literal["subdeck", "flat"] = "subdeck"
     embed_visual_slides: bool = True
     slide_image_dpi: int = Field(default=150, ge=50, le=600)
     concurrency: int = Field(default=4, ge=1, le=32)
     requests_per_minute: int = Field(default=0, ge=0)
-    auto_open_apps: bool = True
+    auto_sync: bool = True
+    auto_launch_anki: bool = True
+    delete_removed_cards: bool = True
     anki_cmd: str = ""
-    obsidian_cmd: str = ""
+    anki_connect_url: str = "http://127.0.0.1:8765"
+    anki_connect_api_key: str = ""
+    anki_note_type: str = "Basic"
+    anki_front_field: str = "Front"
+    anki_back_field: str = "Back"
+    ankiweb_sync: bool = False
     default_provider: str = "gemini"
 
 
@@ -235,32 +241,43 @@ def generate_default_config_toml(
     *,
     input_root: str = "",
     output_root: str = "",
-    obsidian_vault: str = "",
-    attachments_dir: str = "attachments/uniflashcards",
+    attachments_dir: str = "attachments",
     default_provider: str = "gemini",
     model: str = "gemini-3.5-flash-lite",
     fallback_models: list[str] | None = None,
     concurrency: int = 4,
     requests_per_minute: int = 0,
-    auto_open_apps: bool = True,
+    auto_sync: bool = True,
+    auto_launch_anki: bool = True,
+    delete_removed_cards: bool = True,
+    anki_connect_url: str = "http://127.0.0.1:8765",
+    anki_note_type: str = "Basic",
 ) -> str:
-    """Generate a clean, commented starter config.toml aligned with PLAN.md."""
-    auto_open_str = "true" if auto_open_apps else "false"
+    """Generate a clean, commented starter config.toml."""
+    auto_sync_str = "true" if auto_sync else "false"
+    auto_launch_str = "true" if auto_launch_anki else "false"
+    delete_removed_str = "true" if delete_removed_cards else "false"
     cleaned_fallbacks = _clean_model_list(fallback_models or [])
     fallback_items = ", ".join(_toml_quote(m) for m in cleaned_fallbacks)
     return f"""[general]
 input_root = {_toml_quote(input_root)}                  # folder containing per-course PDF subfolders (e.g. ~/Documents/Uni)
-output_root = {_toml_quote(output_root)}                # relative to obsidian_vault; courses go to <output_root>/<Course>
-obsidian_vault = {_toml_quote(obsidian_vault)}
-attachments_dir = {_toml_quote(attachments_dir)}   # relative to obsidian_vault
+output_root = {_toml_quote(output_root)}                # root folder for generated course flashcard folders (e.g. ~/Documents/Flashcards)
+attachments_dir = {_toml_quote(attachments_dir)}   # per-course subfolder for slide PNGs
 deck_mode = "subdeck"                           # "subdeck" (Course::Lesson) or "flat" (Course)
 embed_visual_slides = true
 slide_image_dpi = 150
 concurrency = {concurrency}
 requests_per_minute = {requests_per_minute}                         # 0 = unlimited; set e.g. 5-10 for Gemini Free Tier
-auto_open_apps = {auto_open_str}                           # launch Anki first, then open Obsidian vault on finish
-anki_cmd = ""                                   # optional override (auto-detected on Linux & Windows)
-obsidian_cmd = ""                               # optional override (uses obsidian:// URI by default)
+auto_sync = {auto_sync_str}                              # sync newly generated .md flashcards directly to Anki after `run`
+auto_launch_anki = {auto_launch_str}                       # auto-launch Anki if AnkiConnect is not yet running
+delete_removed_cards = {delete_removed_str}                   # delete Anki notes removed from local .md files on sync
+anki_cmd = ""                                   # optional override (auto-detected on Linux, Windows & macOS)
+anki_connect_url = {_toml_quote(anki_connect_url)}
+anki_connect_api_key = ""
+anki_note_type = {_toml_quote(anki_note_type)}
+anki_front_field = "Front"
+anki_back_field = "Back"
+ankiweb_sync = false                            # set true to also trigger AnkiWeb cloud sync after local sync
 default_provider = {_toml_quote(default_provider)}
 
 [providers.gemini]
@@ -312,7 +329,6 @@ class ResolvedRunConfig:
 
     input_dir: Path
     output_dir: Path
-    obsidian_vault: Path | None
     attachments_dir: Path
     deck: str
     deck_mode: Literal["subdeck", "flat"]
@@ -323,13 +339,39 @@ class ResolvedRunConfig:
     slide_image_dpi: int
     concurrency: int
     requests_per_minute: int
-    auto_open_apps: bool
+    auto_sync: bool
+    auto_launch_anki: bool
+    delete_removed_cards: bool
     anki_cmd: str
-    obsidian_cmd: str
+    anki_connect_url: str
+    anki_connect_api_key: str
+    anki_note_type: str
+    anki_front_field: str
+    anki_back_field: str
+    ankiweb_sync: bool
     force: bool
     dry_run: bool
     cache_dir: Path
     prompts_dir: Path
+
+
+@dataclass(frozen=True)
+class ResolvedSyncConfig:
+    """Fully resolved, immutable parameters for syncing local Markdown files to Anki."""
+
+    target_path: Path
+    attachments_dir: Path
+    anki_connect_url: str
+    anki_connect_api_key: str
+    anki_note_type: str
+    anki_front_field: str
+    anki_back_field: str
+    auto_launch_anki: bool
+    anki_cmd: str
+    delete_removed_cards: bool
+    ankiweb_sync: bool
+    dry_run: bool
+    cache_dir: Path
 
 
 def _expand_path(value: str | Path) -> Path:
@@ -368,6 +410,31 @@ def find_matching_profile(config: AppConfig, course_dir: Path) -> str | None:
     return None
 
 
+def _resolve_profile_output_dir(
+    profile_name: str,
+    profile: ProfileConfig,
+    output_root_path: Path | None,
+) -> Path:
+    """Resolve the output directory for a named profile against optional `output_root_path`."""
+    if profile.output_subdir.strip():
+        subdir = _expand_path(profile.output_subdir.strip())
+        if subdir.is_absolute():
+            return subdir.resolve()
+        if output_root_path is not None:
+            return (output_root_path / subdir).resolve()
+        raise ConfigError(
+            f"Profile '{profile_name}' uses relative output_subdir '{profile.output_subdir}', "
+            "but general.output_root is not configured. Set output_root or pass --out-dir."
+        )
+    if output_root_path is not None:
+        deck_hint = profile.deck.strip() or profile_name
+        return (output_root_path / deck_hint).resolve()
+    raise ConfigError(
+        f"No output directory configured for profile '{profile_name}'. "
+        "Set general.output_root or profile.output_subdir in config.toml."
+    )
+
+
 def resolve_run_config(
     config: AppConfig,
     paths: AppPaths,
@@ -390,7 +457,12 @@ def resolve_run_config(
     requests_per_minute: int | None = None,
     force: bool = False,
     dry_run: bool = False,
-    auto_open_apps: bool | None = None,
+    auto_sync: bool | None = None,
+    auto_launch_anki: bool | None = None,
+    delete_removed_cards: bool | None = None,
+    anki_connect_url: str | None = None,
+    anki_note_type: str | None = None,
+    ankiweb_sync: bool | None = None,
     require_provider: bool = True,
 ) -> ResolvedRunConfig:
     """Resolve effective settings with precedence: CLI > Profile > General/Provider > defaults."""
@@ -404,8 +476,13 @@ def resolve_run_config(
         profile = config.profiles[profile_name]
 
     input_root_path: Path | None = (
-        _expand_path(config.general.input_root).resolve()
+        _expand_path(config.general.input_root.strip()).resolve()
         if config.general.input_root.strip()
+        else None
+    )
+    output_root_path: Path | None = (
+        _expand_path(config.general.output_root.strip()).resolve()
+        if config.general.output_root.strip()
         else None
     )
 
@@ -440,11 +517,6 @@ def resolve_run_config(
             profile_name = matched_profile
             profile = config.profiles[matched_profile]
 
-    # Resolve vault path
-    obsidian_vault: Path | None = None
-    if config.general.obsidian_vault.strip():
-        obsidian_vault = _expand_path(config.general.obsidian_vault).resolve()
-
     # Resolve deck name (CLI > profile.deck > input_dir.name)
     resolved_deck = (
         (deck.strip() if deck else "")
@@ -453,45 +525,26 @@ def resolve_run_config(
         or "Flashcards"
     )
 
-    # Resolve output_dir: CLI --out-dir > profile.output_subdir > output_root/<Course> > obsidian_vault/<Course>
+    # Resolve output_dir: CLI --out-dir > profile.output_subdir > output_root/<Course>
     if out_dir is not None:
         resolved_output_dir = _expand_path(out_dir).resolve()
     elif profile is not None and profile.output_subdir.strip():
-        subdir = _expand_path(profile.output_subdir.strip())
-        if subdir.is_absolute():
-            resolved_output_dir = subdir.resolve()
-        elif obsidian_vault is not None:
-            resolved_output_dir = (obsidian_vault / subdir).resolve()
-        else:
-            raise ConfigError(
-                f"Profile '{profile_name}' uses relative output_subdir '{profile.output_subdir}', "
-                "but general.obsidian_vault is not configured. Set obsidian_vault or pass --out-dir."
-            )
-    elif config.general.output_root.strip():
-        raw_out_root = _expand_path(config.general.output_root.strip())
-        if raw_out_root.is_absolute():
-            base_out = raw_out_root.resolve()
-        elif obsidian_vault is not None:
-            base_out = (obsidian_vault / raw_out_root).resolve()
-        else:
-            raise ConfigError(
-                f"general.output_root '{config.general.output_root}' is relative, "
-                "but general.obsidian_vault is not configured. Set obsidian_vault or pass --out-dir."
-            )
-        resolved_output_dir = (base_out / resolved_deck).resolve()
-    elif obsidian_vault is not None:
-        resolved_output_dir = (obsidian_vault / resolved_deck).resolve()
+        resolved_output_dir = _resolve_profile_output_dir(
+            profile_name or "",
+            profile,
+            output_root_path,
+        )
+    elif output_root_path is not None:
+        resolved_output_dir = (output_root_path / resolved_deck).resolve()
     else:
         raise ConfigError(
-            "No output directory configured. Pass --out-dir or set general.obsidian_vault in config.toml."
+            "No output directory configured. Pass --out-dir or set general.output_root in config.toml."
         )
 
-    # Resolve attachments_dir
-    raw_attachments = _expand_path(config.general.attachments_dir or "attachments/uniflashcards")
+    # Resolve attachments_dir (per-course subfolder under output_dir unless absolute)
+    raw_attachments = _expand_path(config.general.attachments_dir or "attachments")
     if raw_attachments.is_absolute():
         resolved_attachments_dir = raw_attachments.resolve()
-    elif obsidian_vault is not None:
-        resolved_attachments_dir = (obsidian_vault / raw_attachments).resolve()
     else:
         resolved_attachments_dir = (resolved_output_dir / raw_attachments).resolve()
 
@@ -602,16 +655,30 @@ def resolve_run_config(
     if resolved_rpm < 0:
         raise ConfigError("--rpm must be >= 0.")
 
-    resolved_auto_open = (
-        auto_open_apps
-        if auto_open_apps is not None
-        else config.general.auto_open_apps
+    resolved_auto_sync = auto_sync if auto_sync is not None else config.general.auto_sync
+    resolved_auto_launch = (
+        auto_launch_anki if auto_launch_anki is not None else config.general.auto_launch_anki
+    )
+    resolved_delete_removed = (
+        delete_removed_cards
+        if delete_removed_cards is not None
+        else config.general.delete_removed_cards
+    )
+    resolved_anki_url = (
+        (anki_connect_url.strip() if anki_connect_url else "")
+        or config.general.anki_connect_url
+    )
+    resolved_note_type = (
+        (anki_note_type.strip() if anki_note_type else "")
+        or config.general.anki_note_type
+    )
+    resolved_ankiweb_sync = (
+        ankiweb_sync if ankiweb_sync is not None else config.general.ankiweb_sync
     )
 
     return ResolvedRunConfig(
         input_dir=resolved_input_dir,
         output_dir=resolved_output_dir,
-        obsidian_vault=obsidian_vault,
         attachments_dir=resolved_attachments_dir,
         deck=resolved_deck,
         deck_mode=resolved_deck_mode,
@@ -622,11 +689,138 @@ def resolve_run_config(
         slide_image_dpi=config.general.slide_image_dpi,
         concurrency=resolved_concurrency,
         requests_per_minute=resolved_rpm,
-        auto_open_apps=resolved_auto_open,
+        auto_sync=resolved_auto_sync,
+        auto_launch_anki=resolved_auto_launch,
+        delete_removed_cards=resolved_delete_removed,
         anki_cmd=config.general.anki_cmd,
-        obsidian_cmd=config.general.obsidian_cmd,
+        anki_connect_url=resolved_anki_url,
+        anki_connect_api_key=config.general.anki_connect_api_key,
+        anki_note_type=resolved_note_type,
+        anki_front_field=config.general.anki_front_field,
+        anki_back_field=config.general.anki_back_field,
+        ankiweb_sync=resolved_ankiweb_sync,
         force=force,
         dry_run=dry_run,
         cache_dir=paths.cache_dir,
         prompts_dir=paths.prompts_dir,
+    )
+
+
+def resolve_sync_config(
+    config: AppConfig,
+    paths: AppPaths,
+    *,
+    target: Path | None = None,
+    profile_name: str | None = None,
+    anki_connect_url: str | None = None,
+    anki_note_type: str | None = None,
+    auto_launch_anki: bool | None = None,
+    delete_removed_cards: bool | None = None,
+    ankiweb_sync: bool | None = None,
+    dry_run: bool = False,
+) -> ResolvedSyncConfig:
+    """Resolve effective settings for syncing local Markdown flashcard files to Anki."""
+    profile: ProfileConfig | None = None
+    if profile_name:
+        if profile_name not in config.profiles:
+            available = ", ".join(sorted(config.profiles)) or "(none)"
+            raise ConfigError(
+                f"Unknown profile '{profile_name}'. Available profiles: {available}"
+            )
+        profile = config.profiles[profile_name]
+
+    if target is None and profile is None:
+        raise ConfigError(
+            "A course name, Markdown file/folder path, or --profile is required "
+            "(e.g. 'uniflashcards sync Stats')."
+        )
+
+    output_root_path: Path | None = (
+        _expand_path(config.general.output_root.strip()).resolve()
+        if config.general.output_root.strip()
+        else None
+    )
+
+    resolved_target: Path | None = None
+    if target is not None:
+        candidate = _expand_path(target)
+        if candidate.exists() or candidate.is_absolute():
+            resolved_target = candidate.resolve()
+        else:
+            target_str = str(target).strip()
+            matched_child = (
+                _find_course_child(output_root_path, target_str)
+                if output_root_path is not None
+                else None
+            )
+            if matched_child is not None:
+                resolved_target = matched_child
+            else:
+                target_lower = target_str.lower()
+                for prof_key, prof_val in config.profiles.items():
+                    if prof_key.lower() == target_lower or (
+                        prof_val.deck.strip() and prof_val.deck.strip().lower() == target_lower
+                    ):
+                        resolved_target = _resolve_profile_output_dir(
+                            prof_key, prof_val, output_root_path
+                        )
+                        break
+
+            if resolved_target is None:
+                if output_root_path is not None and not candidate.suffix:
+                    resolved_target = (output_root_path / target_str).resolve()
+                else:
+                    resolved_target = candidate.resolve()
+    else:
+        assert profile is not None
+        resolved_target = _resolve_profile_output_dir(
+            profile_name or "", profile, output_root_path
+        )
+
+    base_dir = (
+        resolved_target.parent
+        if (
+            resolved_target.is_file()
+            or (not resolved_target.is_dir() and resolved_target.suffix.lower() == ".md")
+        )
+        else resolved_target
+    )
+    raw_attachments = _expand_path(config.general.attachments_dir or "attachments")
+    if raw_attachments.is_absolute():
+        resolved_attachments_dir = raw_attachments.resolve()
+    else:
+        resolved_attachments_dir = (base_dir / raw_attachments).resolve()
+
+    resolved_url = (
+        (anki_connect_url.strip() if anki_connect_url else "")
+        or config.general.anki_connect_url
+    )
+    resolved_note_type = (
+        (anki_note_type.strip() if anki_note_type else "")
+        or config.general.anki_note_type
+    )
+    resolved_auto_launch = (
+        auto_launch_anki if auto_launch_anki is not None else config.general.auto_launch_anki
+    )
+    resolved_delete = (
+        delete_removed_cards
+        if delete_removed_cards is not None
+        else config.general.delete_removed_cards
+    )
+    resolved_ankiweb = ankiweb_sync if ankiweb_sync is not None else config.general.ankiweb_sync
+
+    return ResolvedSyncConfig(
+        target_path=resolved_target,
+        attachments_dir=resolved_attachments_dir,
+        anki_connect_url=resolved_url,
+        anki_connect_api_key=config.general.anki_connect_api_key,
+        anki_note_type=resolved_note_type,
+        anki_front_field=config.general.anki_front_field,
+        anki_back_field=config.general.anki_back_field,
+        auto_launch_anki=resolved_auto_launch,
+        anki_cmd=config.general.anki_cmd,
+        delete_removed_cards=resolved_delete,
+        ankiweb_sync=resolved_ankiweb,
+        dry_run=dry_run,
+        cache_dir=paths.cache_dir,
     )

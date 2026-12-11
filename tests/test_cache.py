@@ -1,4 +1,4 @@
-"""Tests for SHA-256 caching, skip/force semantics, and zero-API render_from_cache."""
+"""Tests for SHA-256 caching, synced_notes tracking, skip/force semantics, and render_from_cache."""
 
 from __future__ import annotations
 
@@ -61,8 +61,7 @@ def _make_run_config(
     return ResolvedRunConfig(
         input_dir=input_dir,
         output_dir=output_dir,
-        obsidian_vault=tmp_path / "Vault",
-        attachments_dir=tmp_path / "Vault" / "attachments",
+        attachments_dir=output_dir / "attachments",
         deck="Genetics",
         deck_mode=deck_mode,  # type: ignore[arg-type]
         preset="default",
@@ -72,9 +71,16 @@ def _make_run_config(
         slide_image_dpi=96,
         concurrency=2,
         requests_per_minute=0,
-        auto_open_apps=False,
+        auto_sync=False,
+        auto_launch_anki=False,
+        delete_removed_cards=True,
         anki_cmd="",
-        obsidian_cmd="",
+        anki_connect_url="http://127.0.0.1:8765",
+        anki_connect_api_key="",
+        anki_note_type="Basic",
+        anki_front_field="Front",
+        anki_back_field="Back",
+        ankiweb_sync=False,
         force=force,
         dry_run=False,
         cache_dir=tmp_path / "cache",
@@ -110,6 +116,26 @@ def test_cache_roundtrip_and_missing_deck_file(tmp_path: Path) -> None:
     assert cache.load_deck(sha) is None
 
 
+def test_cache_synced_notes_tracking(tmp_path: Path) -> None:
+    cache = FlashcardCache(tmp_path / "cache")
+    md_a = tmp_path / "out" / "01_DNA.md"
+    md_b = tmp_path / "out" / "02_RNA.md"
+
+    assert cache.get_synced_note_ids(md_a) == set()
+
+    cache.replace_synced_note_ids(md_a, [101, 102, 101])
+    cache.replace_synced_note_ids(md_b, [201])
+    assert cache.get_synced_note_ids(md_a) == {101, 102}
+    assert cache.get_synced_note_ids(md_b) == {201}
+
+    cache.replace_synced_note_ids(md_a, [102, 103])
+    assert cache.get_synced_note_ids(md_a) == {102, 103}
+    assert cache.get_synced_note_ids(md_b) == {201}
+
+    cache.replace_synced_note_ids(md_a, [])
+    assert cache.get_synced_note_ids(md_a) == set()
+
+
 def test_skip_cached_skip_exists_force_and_render_from_cache(tmp_path: Path) -> None:
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
@@ -126,7 +152,9 @@ def test_skip_cached_skip_exists_force_and_render_from_cache(tmp_path: Path) -> 
     assert summary1.total_images == 1
     assert provider.calls == 1
     md_path = out_dir / "01_Replication.md"
-    assert "TARGET DECK: Genetics::01_Replication" in md_path.read_text(encoding="utf-8")
+    md_content = md_path.read_text(encoding="utf-8")
+    assert "deck: Genetics::01_Replication" in md_content
+    assert "![Slide 2](attachments/Genetics_01_Replication_slide_02.png)" in md_content
     assert (cfg.attachments_dir / "Genetics_01_Replication_slide_02.png").is_file()
 
     # Second run skips via SHA-256 cache without calling provider
@@ -171,5 +199,5 @@ def test_skip_cached_skip_exists_force_and_render_from_cache(tmp_path: Path) -> 
     assert provider.calls == 3  # untouched!
 
     rendered_md = md_path.read_text(encoding="utf-8")
-    assert "TARGET DECK: Genetics\n" in rendered_md
-    assert "![[" not in rendered_md
+    assert "deck: Genetics\n" in rendered_md
+    assert "![Slide" not in rendered_md

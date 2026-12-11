@@ -1,4 +1,4 @@
-"""Cross-platform detached launcher for Anki and Obsidian."""
+"""Cross-platform detached launcher for Anki."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
-import urllib.parse
 from pathlib import Path
 
 
@@ -52,23 +50,6 @@ def find_anki_command(override: str = "") -> list[str] | None:
     return None
 
 
-def build_obsidian_uri(vault_path: Path | None, target_file: Path | None = None) -> str:
-    """Build an `obsidian://open?...` URI for a vault (and optional note inside it)."""
-    if vault_path is None:
-        return ""
-
-    params: dict[str, str] = {"vault": vault_path.name}
-    if target_file is not None:
-        try:
-            rel = target_file.resolve().relative_to(vault_path.resolve())
-            params["file"] = rel.as_posix()
-        except ValueError:
-            pass
-
-    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
-    return f"obsidian://open?{query}"
-
-
 def launch_detached(cmd: list[str]) -> bool:
     """Spawn a detached background process without blocking or inheriting stdio."""
     if not cmd:
@@ -93,51 +74,9 @@ def launch_detached(cmd: list[str]) -> bool:
         return False
 
 
-def open_uri_detached(uri: str) -> bool:
-    """Open a custom URI (such as `obsidian://...`) via the OS handler without blocking."""
-    if not uri:
-        return False
-    try:
-        if _is_windows() and hasattr(os, "startfile"):
-            os.startfile(uri)  # type: ignore[attr-defined]
-            return True
-        if _is_macos():
-            return launch_detached(["open", uri])
-        xdg = shutil.which("xdg-open")
-        if xdg:
-            return launch_detached([xdg, uri])
-        return False
-    except Exception:
-        return False
-
-
-def launch_anki_and_obsidian(
-    vault_path: Path | None,
-    *,
-    anki_cmd: str = "",
-    obsidian_cmd: str = "",
-    delay_seconds: float = 1.5,
-) -> dict[str, bool]:
-    """Launch Anki first, then open Obsidian vault in detached mode."""
-    anki_started = False
+def launch_anki(anki_cmd: str = "") -> bool:
+    """Launch Anki in detached mode if an executable can be found."""
     resolved_anki = find_anki_command(anki_cmd)
-    if resolved_anki is not None:
-        anki_started = launch_detached(resolved_anki)
-
-    if anki_started and delay_seconds > 0:
-        time.sleep(delay_seconds)
-
-    obsidian_started = False
-    if obsidian_cmd.strip():
-        cmd = shlex.split(obsidian_cmd.strip(), posix=not _is_windows())
-        if vault_path is not None and not any(str(vault_path) in part for part in cmd):
-            uri = build_obsidian_uri(vault_path)
-            if uri:
-                cmd.append(uri)
-        obsidian_started = launch_detached(cmd)
-    else:
-        uri = build_obsidian_uri(vault_path)
-        if uri:
-            obsidian_started = open_uri_detached(uri)
-
-    return {"anki": anki_started, "obsidian": obsidian_started}
+    if resolved_anki is None:
+        return False
+    return launch_detached(resolved_anki)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -72,31 +73,38 @@ def _render_deck_to_disk(
     allow_overwrite: bool,
 ) -> tuple[int, Path | None]:
     """Render visual slides (if enabled), format Markdown, and write safely to disk."""
-    slide_images: dict[int, str] = {}
+    slide_image_links: dict[int, str] = {}
     if config.embed_visual_slides:
         visual_pages = sorted({card.slide_page for card in deck.cards if card.needs_slide_image})
         if visual_pages:
             image_prefix = f"{config.deck}_{pdf_path.stem}"
-            slide_images = render_visual_slides(
+            rendered_filenames = render_visual_slides(
                 pdf_path=pdf_path,
                 page_numbers=visual_pages,
                 attachments_dir=config.attachments_dir,
                 image_prefix=image_prefix,
                 dpi=config.slide_image_dpi,
             )
+            for page_num, filename in rendered_filenames.items():
+                img_abs = config.attachments_dir / filename
+                try:
+                    rel = Path(os.path.relpath(img_abs, output_md_path.parent)).as_posix()
+                except ValueError:
+                    rel = img_abs.as_posix()
+                slide_image_links[page_num] = rel
 
     markdown = format_deck_markdown(
         deck=deck,
         deck_name=config.deck,
         deck_mode=config.deck_mode,
-        slide_images=slide_images,
+        slide_images=slide_image_links,
     )
     _, backup_path = write_markdown_safely(
         output_md_path,
         markdown,
         force=allow_overwrite,
     )
-    return len(slide_images), backup_path
+    return len(slide_image_links), backup_path
 
 
 def run_pipeline(

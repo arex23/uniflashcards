@@ -36,7 +36,7 @@ Core Rules (follow strictly):
    - Make every `front` an unambiguous, self-contained question. Never anchor questions to slide sequence or unlabeled example numbering (avoid *"What does this diagram show?"*, *"What does the first example represent?"*, or *"In solution slide (2), what..."*).
    - Make every `back` concise, accurate, final, and directly testable — never include scratchpad reasoning, self-corrections (e.g., *"wait..."*, *"actually..."*), or unprompted trial arithmetic.
 6. Mathematics & Formatting:
-   - Format all mathematical expressions using Obsidian/MathJax LaTeX: `$...$` for inline math and `$$...$$` for display equations.
+   - Format all mathematical expressions using MathJax LaTeX: `$...$` for inline math and `$$...$$` for display equations.
 7. Visual Slide Flag (`needs_slide_image`):
    - Set `needs_slide_image: true` ONLY when understanding or verifying the answer genuinely depends on seeing a figure, plot, anatomical/molecular diagram, circuit, tree, or spatial layout on that slide.
    - Set `needs_slide_image: false` for purely textual, conceptual, or formula-only cards.

@@ -1,4 +1,4 @@
-"""Tests for Typer CLI commands and cross-platform launcher."""
+"""Tests for Typer CLI commands (`init`, `run`, `sync`, `render`, `presets`, `profiles`) and launcher."""
 
 from __future__ import annotations
 
@@ -9,14 +9,17 @@ import pytest
 from typer.testing import CliRunner
 
 from uniflashcards import __version__
+from uniflashcards.anki_connect import AnkiConnectionError
 from uniflashcards.cache import FlashcardCache, compute_file_sha256
 from uniflashcards.cli import app
-from uniflashcards.launcher import (
-    build_obsidian_uri,
-    find_anki_command,
-    launch_anki_and_obsidian,
+from uniflashcards.launcher import find_anki_command, launch_anki
+from uniflashcards.models import (
+    Flashcard,
+    LectureDeck,
+    SyncFileResult,
+    SyncFileStatus,
+    SyncSummary,
 )
-from uniflashcards.models import Flashcard, LectureDeck
 
 
 runner = CliRunner()
@@ -41,8 +44,8 @@ def test_cli_version_init_presets_and_profiles(
 
     cfg_file = tmp_path / "cfg" / "config.toml"
     cache_dir = tmp_path / "cache"
-    vault_dir = tmp_path / "Vault"
-    vault_dir.mkdir()
+    out_root = tmp_path / "Flashcards"
+    out_root.mkdir()
     monkeypatch.setenv("UNIFLASHCARDS_CACHE_DIR", str(cache_dir))
 
     res_init = runner.invoke(
@@ -52,8 +55,8 @@ def test_cli_version_init_presets_and_profiles(
             "--non-interactive",
             "--config",
             str(cfg_file),
-            "--vault",
-            str(vault_dir),
+            "--output-root",
+            str(out_root),
         ],
     )
     assert res_init.exit_code == 0
@@ -75,6 +78,7 @@ def test_cli_version_init_presets_and_profiles(
     res_profiles = runner.invoke(app, ["profiles", "--config", str(cfg_file)])
     assert res_profiles.exit_code == 0
     assert "gemini" in res_profiles.output
+    assert "AnkiConnect URL" in res_profiles.output
 
 
 def test_cli_run_dry_run_and_render_from_cache(
@@ -84,7 +88,7 @@ def test_cli_run_dry_run_and_render_from_cache(
     cfg_file = tmp_path / "cfg" / "config.toml"
     cache_dir = tmp_path / "cache"
     in_dir = tmp_path / "slides"
-    out_dir = tmp_path / "vault" / "Stats"
+    out_dir = tmp_path / "Flashcards" / "Stats"
     in_dir.mkdir()
     monkeypatch.setenv("UNIFLASHCARDS_CACHE_DIR", str(cache_dir))
 
@@ -92,7 +96,14 @@ def test_cli_run_dry_run_and_render_from_cache(
 
     runner.invoke(
         app,
-        ["init", "--non-interactive", "--config", str(cfg_file), "--vault", str(tmp_path / "vault")],
+        [
+            "init",
+            "--non-interactive",
+            "--config",
+            str(cfg_file),
+            "--output-root",
+            str(tmp_path / "Flashcards"),
+        ],
     )
 
     res_dry = runner.invoke(
@@ -109,7 +120,7 @@ def test_cli_run_dry_run_and_render_from_cache(
             "--chunk-size",
             "5",
             "--dry-run",
-            "--no-open",
+            "--no-sync",
         ],
     )
     assert res_dry.exit_code == 0
@@ -140,6 +151,26 @@ def test_cli_run_dry_run_and_render_from_cache(
         pdf,
     )
 
+    sync_calls: list[list[Path]] = []
+    monkeypatch.setattr(
+        "uniflashcards.cli.sync_markdown_files",
+        lambda md_files, cfg, on_event=None: (
+            sync_calls.append(list(md_files))
+            or SyncSummary.from_results(
+                [
+                    SyncFileResult(
+                        md_path=md_files[0],
+                        deck="Statistics",
+                        status=SyncFileStatus.SYNCED,
+                        added=1,
+                    )
+                ],
+                0.1,
+            )
+        ),
+    )
+
+    # Render without --sync does NOT sync to Anki
     res_render = runner.invoke(
         app,
         [
@@ -152,16 +183,36 @@ def test_cli_run_dry_run_and_render_from_cache(
             "--deck",
             "Statistics",
             "--flat-deck",
-            "--no-open",
         ],
     )
     assert res_render.exit_code == 0
     assert "rendered" in res_render.output
+    assert sync_calls == []
     md_path = out_dir / "01_Probability.md"
     assert md_path.is_file()
     content = md_path.read_text(encoding="utf-8")
-    assert "TARGET DECK: Statistics\n" in content
-    assert "![[Statistics_01_Probability_slide_03.png]]" in content
+    assert "deck: Statistics\n" in content
+    assert "![Slide 3](attachments/Statistics_01_Probability_slide_03.png)" in content
+    assert (out_dir / "attachments" / "Statistics_01_Probability_slide_03.png").is_file()
+
+    # Render with --sync DOES sync rendered files
+    res_render_sync = runner.invoke(
+        app,
+        [
+            "render",
+            str(in_dir),
+            "--config",
+            str(cfg_file),
+            "--out-dir",
+            str(out_dir),
+            "--deck",
+            "Statistics",
+            "--flat-deck",
+            "--sync",
+        ],
+    )
+    assert res_render_sync.exit_code == 0
+    assert sync_calls == [[md_path.resolve()]]
 
 
 def test_cli_run_exits_nonzero_on_failed_pdf(
@@ -185,51 +236,40 @@ def test_cli_run_exits_nonzero_on_failed_pdf(
             str(cfg_file),
             "--out-dir",
             str(out_dir),
-            "--no-open",
+            "--no-sync",
         ],
     )
     assert res.exit_code == 1
     assert "failed" in res.output
 
 
-def test_launcher_uri_and_detached_calls(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    vault = tmp_path / "My Study Vault"
-    vault.mkdir()
-    note = vault / "Bio" / "01_Intro.md"
-    note.parent.mkdir()
-    note.write_text("hi", encoding="utf-8")
-
-    uri = build_obsidian_uri(vault, note)
-    assert uri == "obsidian://open?vault=My%20Study%20Vault&file=Bio%2F01_Intro.md"
-    assert build_obsidian_uri(None) == ""
-
-    monkeypatch.setattr("uniflashcards.launcher.shutil.which", lambda name: "/usr/bin/anki" if name == "anki" else None)
+def test_launcher_anki_detection_and_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "uniflashcards.launcher.shutil.which",
+        lambda name: "/usr/bin/anki" if name == "anki" else None,
+    )
     assert find_anki_command() == ["/usr/bin/anki"]
     assert find_anki_command("custom-anki --profile Study") == ["custom-anki", "--profile", "Study"]
 
     launched: list[list[str]] = []
     monkeypatch.setattr("uniflashcards.launcher.launch_detached", lambda cmd: launched.append(cmd) or True)
-    monkeypatch.setattr("uniflashcards.launcher.open_uri_detached", lambda u: launched.append([u]) or True)
-    monkeypatch.setattr("uniflashcards.launcher.time.sleep", lambda _: None)
 
-    status = launch_anki_and_obsidian(vault)
-    assert status == {"anki": True, "obsidian": True}
-    assert launched[0] == ["/usr/bin/anki"]
-    assert launched[1] == ["obsidian://open?vault=My%20Study%20Vault"]
+    assert launch_anki() is True
+    assert launched == [["/usr/bin/anki"]]
+
+    monkeypatch.setattr("uniflashcards.launcher.find_anki_command", lambda _="": None)
+    assert launch_anki() is False
 
 
-def test_cli_requires_explicit_target_and_never_autoruns(
+def test_cli_requires_explicit_target_and_handles_auto_sync_and_no_sync(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     uni = tmp_path / "Documents" / "Uni"
-    vault = tmp_path / "Documents" / "Vault1" / "UniVault"
+    out_root = tmp_path / "Documents" / "Flashcards"
     (uni / "Stats").mkdir(parents=True)
     (uni / "PastExam").mkdir(parents=True)
-    vault.mkdir(parents=True)
+    out_root.mkdir(parents=True)
 
     _make_pdf(uni / "Stats" / "01_Distributions.pdf", pages=2)
     _make_pdf(uni / "PastExam" / "old_exam.pdf", pages=2)
@@ -241,10 +281,9 @@ def test_cli_requires_explicit_target_and_never_autoruns(
     cfg_file.write_text(
         f"""[general]
 input_root = "{uni.as_posix()}"
-output_root = "Flashcards/Active"
-obsidian_vault = "{vault.as_posix()}"
-attachments_dir = "Media/uniflashcards"
-auto_open_apps = true
+output_root = "{out_root.as_posix()}"
+attachments_dir = "attachments"
+auto_sync = true
 default_provider = "gemini"
 
 [providers.gemini]
@@ -276,49 +315,127 @@ preset = "statistics"
                 )
             ]
 
-    launch_calls: list[Path | None] = []
-    monkeypatch.setattr("uniflashcards.pipeline.create_provider", lambda *a, **kw: _FakeProvider())
-    monkeypatch.setattr(
-        "uniflashcards.cli.launch_anki_and_obsidian",
-        lambda vault_path, **kw: launch_calls.append(vault_path) or {"anki": True, "obsidian": True},
-    )
+    synced_batches: list[list[Path]] = []
 
-    # 1. Bare `uniflashcards` and `uniflashcards --config ...` print help, exit 0, and touch nothing
+    def fake_sync_markdown_files(md_files, sync_cfg, on_event=None):  # type: ignore[no-untyped-def]
+        synced_batches.append(list(md_files))
+        return SyncSummary.from_results(
+            [
+                SyncFileResult(
+                    md_path=md_files[0],
+                    deck="Stats::01_Distributions",
+                    status=SyncFileStatus.SYNCED,
+                    added=1,
+                )
+            ],
+            0.05,
+        )
+
+    monkeypatch.setattr("uniflashcards.pipeline.create_provider", lambda *a, **kw: _FakeProvider())
+    monkeypatch.setattr("uniflashcards.cli.sync_markdown_files", fake_sync_markdown_files)
+
+    # 1. Bare `uniflashcards` and `uniflashcards --config ...` print help, exit 0, touch nothing
     for args in ([], ["--config", str(cfg_file)]):
         res_bare = runner.invoke(app, args)
         assert res_bare.exit_code == 0
         assert "Usage: uniflashcards" in res_bare.output
     assert called_files == []
-    assert not (vault / "Flashcards").exists()
+    assert not (out_root / "Stats").exists()
 
-    # 2. `uniflashcards run` and `uniflashcards render` without course/--profile exit 1
-    for sub in ("run", "render"):
+    # 2. `run`, `render`, and `sync` without course/--profile exit 1
+    for sub in ("run", "render", "sync"):
         res_missing = runner.invoke(app, [sub, "--config", str(cfg_file)])
         assert res_missing.exit_code == 1
         assert "required" in res_missing.output.lower()
     assert called_files == []
 
-    # 3. `uniflashcards run Stats --config ...` processes ONLY Stats/ and ignores PastExam/
+    # 3. `uniflashcards run Stats` processes ONLY Stats/ and auto-syncs generated .md
     res_stats = runner.invoke(app, ["run", "Stats", "--config", str(cfg_file)])
     assert res_stats.exit_code == 0
     assert called_files == ["01_Distributions.pdf"]
 
-    stats_md = vault / "Flashcards" / "Active" / "Stats" / "01_Distributions.md"
+    stats_md = out_root / "Stats" / "01_Distributions.md"
     assert stats_md.is_file()
-    assert not (vault / "Flashcards" / "Active" / "PastExam").exists()
-    assert "TARGET DECK: Stats::01_Distributions" in stats_md.read_text(encoding="utf-8")
+    assert not (out_root / "PastExam").exists()
+    assert "deck: Stats::01_Distributions" in stats_md.read_text(encoding="utf-8")
     assert any("Statistics" in p for p in seen_prompts)
-    assert launch_calls == [vault.resolve()]
+    assert synced_batches == [[stats_md.resolve()]]
 
-    # 4. `uniflashcards render Stats --config ... --flat-deck --no-open` re-renders ONLY Stats/
-    res_render = runner.invoke(
-        app,
-        ["render", "Stats", "--config", str(cfg_file), "--flat-deck", "--no-open"],
+    # 4. `run Stats --force --no-sync` skips Anki sync
+    synced_batches.clear()
+    res_nosync = runner.invoke(app, ["run", "Stats", "--config", str(cfg_file), "--force", "--no-sync"])
+    assert res_nosync.exit_code == 0
+    assert synced_batches == []
+
+    # 5. If AnkiConnect fails during `run` auto-sync, `.md` is still preserved and CLI exits 1 with sync tip
+    def fail_sync(*a, **kw):  # type: ignore[no-untyped-def]
+        raise AnkiConnectionError("AnkiConnect unreachable")
+
+    monkeypatch.setattr("uniflashcards.cli.sync_markdown_files", fail_sync)
+    res_conn_err = runner.invoke(app, ["run", "Stats", "--config", str(cfg_file), "--force"])
+    assert res_conn_err.exit_code == 1
+    assert stats_md.is_file()
+    assert "uniflashcards sync" in res_conn_err.output
+
+
+def test_cli_sync_command_targets_and_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_root = tmp_path / "Flashcards"
+    stats_dir = out_root / "Stats"
+    stats_dir.mkdir(parents=True)
+    md_file = stats_dir / "01_Bayes.md"
+    md_file.write_text("---\ndeck: Stats::01_Bayes\n---\n\n### Front\nQ\n\n### Back\nA\n", encoding="utf-8")
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f"""[general]
+output_root = "{out_root.as_posix()}"
+
+[profiles.stats]
+output_subdir = "Stats"
+""",
+        encoding="utf-8",
     )
-    assert res_render.exit_code == 0
-    assert "TARGET DECK: Stats\n" in stats_md.read_text(encoding="utf-8")
-    assert not (vault / "Flashcards" / "Active" / "PastExam").exists()
-    assert called_files == ["01_Distributions.pdf"]
+
+    seen_sync_cfgs: list[object] = []
+
+    def fake_sync_target(sync_cfg, on_event=None):  # type: ignore[no-untyped-def]
+        seen_sync_cfgs.append(sync_cfg)
+        return SyncSummary.from_results(
+            [
+                SyncFileResult(
+                    md_path=md_file,
+                    deck="Stats::01_Bayes",
+                    status=SyncFileStatus.DRY_RUN if sync_cfg.dry_run else SyncFileStatus.SYNCED,
+                    added=1,
+                )
+            ],
+            0.02,
+        )
+
+    monkeypatch.setattr("uniflashcards.cli.sync_target", fake_sync_target)
+
+    # 1. Course shorthand + --no-delete + --dry-run
+    res_course = runner.invoke(
+        app,
+        ["sync", "Stats", "--config", str(cfg_file), "--no-delete", "--dry-run"],
+    )
+    assert res_course.exit_code == 0
+    assert seen_sync_cfgs[-1].target_path == stats_dir.resolve()  # type: ignore[attr-defined]
+    assert seen_sync_cfgs[-1].delete_removed_cards is False  # type: ignore[attr-defined]
+    assert seen_sync_cfgs[-1].dry_run is True  # type: ignore[attr-defined]
+
+    # 2. Single .md file path
+    res_file = runner.invoke(app, ["sync", str(md_file), "--config", str(cfg_file)])
+    assert res_file.exit_code == 0
+    assert seen_sync_cfgs[-1].target_path == md_file.resolve()  # type: ignore[attr-defined]
+
+    # 3. --profile stats
+    res_prof = runner.invoke(app, ["sync", "--profile", "stats", "--config", str(cfg_file)])
+    assert res_prof.exit_code == 0
+    assert seen_sync_cfgs[-1].target_path == stats_dir.resolve()  # type: ignore[attr-defined]
 
 
 def test_cli_fallback_models_flag_and_truncated_error_summary(
@@ -348,7 +465,7 @@ def test_cli_fallback_models_flag_and_truncated_error_summary(
     monkeypatch.setattr("uniflashcards.pipeline.create_provider", fake_create_provider)
 
     cfg_file = tmp_path / "config.toml"
-    cfg_file.write_text("[general]\nauto_open_apps = false\n", encoding="utf-8")
+    cfg_file.write_text("[general]\nauto_sync = false\n", encoding="utf-8")
 
     custom_cache = tmp_path / "isolated_cache"
     res = runner.invoke(
@@ -367,7 +484,7 @@ def test_cli_fallback_models_flag_and_truncated_error_summary(
             "--fallback-models",
             "gemini-3.8-flash, gemini-3.5-flash-lite",
             "--fallback-on-transient",
-            "--no-open",
+            "--no-sync",
         ],
     )
     assert res.exit_code == 1
@@ -391,7 +508,7 @@ def test_cli_thinking_and_image_dpi_flags(
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(
         """[general]
-auto_open_apps = false
+auto_sync = false
 default_provider = "mimo"
 
 [providers.mimo]
@@ -432,7 +549,7 @@ image_dpi = 96
             str(tmp_path / "cache_off"),
             "--out-dir",
             str(out_dir / "off"),
-            "--no-open",
+            "--no-sync",
         ],
     )
     assert res_off.exit_code == 0
@@ -454,12 +571,10 @@ image_dpi = 96
             "--thinking",
             "--image-dpi",
             "120",
-            "--no-open",
+            "--no-sync",
         ],
     )
     assert res_on.exit_code == 0
     assert "120 DPI" in res_on.output
     assert "enabled" in res_on.output
     assert seen_cfgs == [(False, 96), (True, 120)]
-
-

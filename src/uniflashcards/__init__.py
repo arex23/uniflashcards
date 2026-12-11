@@ -1,3 +1,3 @@
-"""UniFlashcards — Turn lecture slide PDFs into Obsidian_to_Anki flashcards."""
+"""UniFlashcards — Turn lecture slide PDFs into editable Markdown flashcards and sync them to Anki."""
 
 __version__ = "0.1.0"

@@ -33,7 +33,7 @@ _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
 
 def sanitize_filename_part(value: str) -> str:
-    """Sanitize a string for safe cross-platform filenames and Obsidian wikilinks."""
+    """Sanitize a string for safe cross-platform filenames and Markdown links."""
     cleaned = _UNSAFE_FILENAME_RE.sub("_", value.strip())
     cleaned = _MULTI_UNDERSCORE_RE.sub("_", cleaned).strip("_. ")
     return cleaned or "slide"

@@ -21,17 +21,19 @@ from rich.progress import (
 from rich.table import Table
 
 from uniflashcards import __version__
+from uniflashcards.anki_connect import ANKICONNECT_ADDON_CODE, AnkiConnectError
 from uniflashcards.config import (
     ConfigError,
     ResolvedRunConfig,
+    ResolvedSyncConfig,
     generate_default_config_toml,
     get_app_paths,
     load_config,
     load_env_files,
     resolve_run_config,
+    resolve_sync_config,
 )
-from uniflashcards.launcher import launch_anki_and_obsidian
-from uniflashcards.models import FileStatus, RunSummary
+from uniflashcards.models import FileStatus, RunSummary, SyncFileStatus, SyncSummary
 from uniflashcards.pipeline import PipelineEvent, render_from_cache, run_pipeline
 from uniflashcards.prompts import (
     PromptNotFoundError,
@@ -39,11 +41,12 @@ from uniflashcards.prompts import (
     list_presets,
     load_prompt,
 )
+from uniflashcards.sync import SyncEvent, sync_markdown_files, sync_target
 
 
 app = typer.Typer(
     name="uniflashcards",
-    help="Turn university lecture slide PDFs into Obsidian_to_Anki flashcards.",
+    help="Turn university lecture slide PDFs into editable Markdown flashcards and sync them directly to Anki.",
     no_args_is_help=False,
     rich_markup_mode="rich",
 )
@@ -92,6 +95,13 @@ _STATUS_STYLE: dict[FileStatus, str] = {
     FileStatus.FAILED: "[red]failed[/red]",
 }
 
+_SYNC_STATUS_STYLE: dict[SyncFileStatus, str] = {
+    SyncFileStatus.SYNCED: "[green]synced[/green]",
+    SyncFileStatus.UNCHANGED: "[dim]unchanged[/dim]",
+    SyncFileStatus.DRY_RUN: "[cyan]dry-run[/cyan]",
+    SyncFileStatus.FAILED: "[red]failed[/red]",
+}
+
 
 def _print_run_header(resolved: ResolvedRunConfig, *, title: str, is_render: bool = False) -> None:
     grid = Table.grid(padding=(0, 2))
@@ -114,6 +124,10 @@ def _print_run_header(resolved: ResolvedRunConfig, *, title: str, is_render: boo
         grid.add_row("Thinking", "enabled" if resolved.provider.thinking else "disabled")
         rpm_label = str(resolved.requests_per_minute) if resolved.requests_per_minute > 0 else "unlimited"
         grid.add_row("Concurrency", f"{resolved.concurrency} workers (RPM: {rpm_label})")
+        grid.add_row(
+            "Anki Auto-Sync",
+            f"enabled ({resolved.anki_connect_url})" if resolved.auto_sync else "disabled",
+        )
     flags: list[str] = []
     if resolved.dry_run:
         flags.append("dry-run")
@@ -126,6 +140,28 @@ def _print_run_header(resolved: ResolvedRunConfig, *, title: str, is_render: boo
     if flags:
         grid.add_row("Flags", ", ".join(flags))
     console.print(Panel(grid, title=title, border_style="blue"))
+
+
+def _print_sync_header(sync_cfg: ResolvedSyncConfig, *, title: str = "UniFlashcards Sync") -> None:
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold cyan")
+    grid.add_column()
+    grid.add_row("Target", str(sync_cfg.target_path))
+    grid.add_row("Attachments", str(sync_cfg.attachments_dir))
+    grid.add_row("AnkiConnect", sync_cfg.anki_connect_url)
+    grid.add_row("Note Type", sync_cfg.anki_note_type)
+    flags: list[str] = []
+    if sync_cfg.dry_run:
+        flags.append("dry-run")
+    if not sync_cfg.delete_removed_cards:
+        flags.append("no-delete")
+    if not sync_cfg.auto_launch_anki:
+        flags.append("no-launch-anki")
+    if sync_cfg.ankiweb_sync:
+        flags.append("ankiweb-sync")
+    if flags:
+        grid.add_row("Flags", ", ".join(flags))
+    console.print(Panel(grid, title=title, border_style="cyan"))
 
 
 def _truncate_detail(text: str, max_len: int = 120) -> str:
@@ -175,6 +211,60 @@ def _print_summary(summary: RunSummary) -> None:
         f"skipped={summary.skipped}, dry_run={summary.dry_run}, failed={summary.failed} | "
         f"cards={summary.total_cards}, images={summary.total_images} | "
         f"elapsed={summary.elapsed_seconds:.2f}s"
+    )
+
+
+def _print_sync_summary(summary: SyncSummary) -> None:
+    table = Table(title="Anki Sync Summary", show_lines=False)
+    table.add_column("Markdown File", style="bold")
+    table.add_column("Deck")
+    table.add_column("Status")
+    table.add_column("Added", justify="right")
+    table.add_column("Updated", justify="right")
+    table.add_column("Unchanged", justify="right")
+    table.add_column("Deleted", justify="right")
+    table.add_column("Media", justify="right")
+    table.add_column("Details")
+
+    for res in summary.results:
+        detail = ""
+        if res.error:
+            detail = f"[red]{_truncate_detail(res.error)}[/red]"
+        elif res.warnings:
+            detail = f"[yellow]{_truncate_detail('; '.join(res.warnings))}[/yellow]"
+        table.add_row(
+            res.md_path.name,
+            res.deck or "-",
+            _SYNC_STATUS_STYLE.get(res.status, res.status.value),
+            str(res.added),
+            str(res.updated),
+            str(res.unchanged),
+            str(res.deleted),
+            str(res.media_uploaded),
+            detail,
+        )
+
+    if summary.results:
+        console.print(table)
+    else:
+        console.print("[yellow]No Markdown (.md) files found to sync.[/yellow]")
+
+    extras: list[str] = []
+    if summary.offline_dry_run:
+        extras.append("offline preview (AnkiConnect not running)")
+    if summary.anki_launched:
+        extras.append("Anki auto-launched")
+    if summary.ankiweb_synced:
+        extras.append("AnkiWeb synced")
+    extra_suffix = f" ({', '.join(extras)})" if extras else ""
+
+    console.print(
+        f"[bold]Sync Totals:[/bold] {summary.total_files} file(s) | "
+        f"synced={summary.synced}, unchanged={summary.unchanged_files}, "
+        f"dry_run={summary.dry_run}, failed={summary.failed} | "
+        f"added={summary.total_added}, updated={summary.total_updated}, "
+        f"deleted={summary.total_deleted}, media={summary.total_media_uploaded} | "
+        f"elapsed={summary.elapsed_seconds:.2f}s{extra_suffix}"
     )
 
 
@@ -232,18 +322,113 @@ def _execute_with_progress(
         return run_pipeline(resolved, on_event=_on_event)
 
 
-def _launch_apps_once(resolved: ResolvedRunConfig, total_changed: int) -> None:
-    if not resolved.auto_open_apps or resolved.dry_run or total_changed <= 0:
-        return
-    launched = launch_anki_and_obsidian(
-        resolved.obsidian_vault,
+def _execute_sync_with_progress(
+    sync_cfg: ResolvedSyncConfig,
+    *,
+    md_files: list[Path] | None = None,
+) -> SyncSummary:
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        sync_task = progress.add_task("Preparing Anki sync...", total=None)
+
+        def _on_event(event: SyncEvent) -> None:
+            if event.kind == "sync_started":
+                progress.update(
+                    sync_task,
+                    total=max(event.total_files, 1),
+                    completed=0,
+                    description="Connecting to AnkiConnect",
+                )
+            elif event.kind == "anki_launching":
+                progress.update(sync_task, description="Launching Anki...")
+                progress.console.print(f"[dim]{event.message}[/dim]")
+            elif event.kind == "anki_connected":
+                progress.update(sync_task, description="Syncing flashcards to Anki")
+            elif event.kind == "file_started" and event.md_path is not None:
+                progress.update(sync_task, description=f"Syncing: {event.md_path.name}")
+            elif event.kind == "file_finished" and event.md_path is not None:
+                progress.advance(sync_task, 1)
+                if event.result:
+                    for warning in event.result.warnings:
+                        progress.console.print(
+                            f"[yellow]Warning ({event.md_path.name}):[/yellow] {warning}"
+                        )
+                    if event.result.error:
+                        progress.console.print(
+                            f"[red]Error ({event.md_path.name}):[/red] {event.result.error}"
+                        )
+            elif event.kind == "sync_finished":
+                progress.update(sync_task, description="Sync complete")
+
+        if md_files is not None:
+            return sync_markdown_files(md_files, sync_cfg, on_event=_on_event)
+        return sync_target(sync_cfg, on_event=_on_event)
+
+
+def _build_sync_config_from_run(resolved: ResolvedRunConfig) -> ResolvedSyncConfig:
+    return ResolvedSyncConfig(
+        target_path=resolved.output_dir,
+        attachments_dir=resolved.attachments_dir,
+        anki_connect_url=resolved.anki_connect_url,
+        anki_connect_api_key=resolved.anki_connect_api_key,
+        anki_note_type=resolved.anki_note_type,
+        anki_front_field=resolved.anki_front_field,
+        anki_back_field=resolved.anki_back_field,
+        auto_launch_anki=resolved.auto_launch_anki,
         anki_cmd=resolved.anki_cmd,
-        obsidian_cmd=resolved.obsidian_cmd,
+        delete_removed_cards=resolved.delete_removed_cards,
+        ankiweb_sync=resolved.ankiweb_sync,
+        dry_run=resolved.dry_run,
+        cache_dir=resolved.cache_dir,
     )
-    console.print(
-        f"[dim]Auto-launch: Anki={'started' if launched['anki'] else 'not found/skipped'}, "
-        f"Obsidian={'opened' if launched['obsidian'] else 'not opened/skipped'}[/dim]"
-    )
+
+
+def _sync_after_pipeline(
+    resolved: ResolvedRunConfig,
+    summary: RunSummary,
+    *,
+    is_render: bool,
+) -> None:
+    target_status = FileStatus.RENDERED if is_render else FileStatus.PROCESSED
+    changed_md = [
+        res.output_md_path
+        for res in summary.results
+        if res.status == target_status and res.output_md_path is not None
+    ]
+    if not changed_md:
+        if summary.total_pdfs > 0 and summary.failed == 0:
+            console.print(
+                f"[dim]No new/regenerated PDFs. To sync local .md edits to Anki, "
+                f"run: uniflashcards sync {resolved.output_dir}[/dim]"
+            )
+        return
+
+    sync_cfg = _build_sync_config_from_run(resolved)
+    try:
+        sync_summary = _execute_sync_with_progress(sync_cfg, md_files=changed_md)
+    except (AnkiConnectError, FileNotFoundError, ValueError) as exc:
+        err_console.print(f"[red]Anki sync error:[/red] {exc}")
+        err_console.print(
+            f"[dim]Markdown files are saved in {resolved.output_dir}. "
+            f"Sync later with: uniflashcards sync {resolved.output_dir}[/dim]"
+        )
+        raise typer.Exit(code=1) from exc
+
+    _print_sync_summary(sync_summary)
+    if sync_summary.failed > 0:
+        err_console.print(
+            f"[dim]Markdown files are saved in {resolved.output_dir}. "
+            f"Fix errors and re-sync with: uniflashcards sync {resolved.output_dir}[/dim]"
+        )
+        raise typer.Exit(code=1)
 
 
 def _execute_course(
@@ -268,7 +453,11 @@ def _execute_course(
     rpm: int | None = None,
     force: bool = False,
     dry_run: bool = False,
-    open_apps: bool | None = None,
+    sync: bool | None = None,
+    launch_anki: bool | None = None,
+    delete_removed: bool | None = None,
+    anki_url: str | None = None,
+    ankiweb_sync: bool | None = None,
     is_render: bool = False,
 ) -> None:
     paths = get_app_paths(config_override=config, cache_dir_override=cache_dir)
@@ -307,7 +496,11 @@ def _execute_course(
             requests_per_minute=rpm,
             force=force,
             dry_run=dry_run,
-            auto_open_apps=open_apps,
+            auto_sync=sync,
+            auto_launch_anki=launch_anki,
+            delete_removed_cards=delete_removed,
+            anki_connect_url=anki_url,
+            ankiweb_sync=ankiweb_sync,
             require_provider=not is_render,
         )
     except ConfigError as exc:
@@ -328,7 +521,10 @@ def _execute_course(
         raise typer.Exit(code=1) from exc
 
     _print_summary(summary)
-    _launch_apps_once(resolved, summary.processed + summary.rendered)
+
+    should_sync = (sync is True) if is_render else resolved.auto_sync
+    if should_sync and not resolved.dry_run:
+        _sync_after_pipeline(resolved, summary, is_render=is_render)
 
     if summary.failed > 0:
         raise typer.Exit(code=1)
@@ -347,16 +543,23 @@ def init_cmd(
     ] = None,
     output_root: Annotated[
         Optional[str],
-        typer.Option("--output-root", help="Output base folder (relative to vault or absolute)."),
-    ] = None,
-    vault: Annotated[
-        Optional[str],
-        typer.Option("--vault", help="Path to your Obsidian vault."),
+        typer.Option(
+            "--output-root",
+            help="Root folder for generated course flashcard folders (e.g. ~/Documents/Flashcards).",
+        ),
     ] = None,
     attachments_dir: Annotated[
         str,
-        typer.Option("--attachments-dir", help="Attachments subfolder relative to Obsidian vault."),
-    ] = "attachments/uniflashcards",
+        typer.Option("--attachments-dir", help="Per-course attachments subfolder name."),
+    ] = "attachments",
+    anki_url: Annotated[
+        str,
+        typer.Option("--anki-url", help="AnkiConnect HTTP URL."),
+    ] = "http://127.0.0.1:8765",
+    note_type: Annotated[
+        str,
+        typer.Option("--note-type", help="Default Anki note type name."),
+    ] = "Basic",
     provider: Annotated[
         str,
         typer.Option("--provider", help="Default AI provider name."),
@@ -381,13 +584,15 @@ def init_cmd(
 
     input_root_val = input_root or ""
     output_root_val = output_root or ""
-    vault_path = vault or ""
     attachments_val = attachments_dir
+    anki_url_val = anki_url
+    note_type_val = note_type
     default_provider = provider
     default_model = model
     concurrency = 4
     rpm = 0
-    auto_open = True
+    auto_sync = True
+    auto_launch = True
 
     if not non_interactive:
         console.print(
@@ -403,20 +608,28 @@ def init_cmd(
             "Input root folder for course PDF subfolders (e.g. ~/Documents/Uni)",
             default=input_root_val,
         )
-        vault_path = typer.prompt("Obsidian vault path (leave blank to configure later)", default=vault_path)
         output_root_val = typer.prompt(
-            "Output root inside Obsidian vault (e.g. Flashcards/Active)",
+            "Output root folder for generated flashcard folders (e.g. ~/Documents/Flashcards)",
             default=output_root_val,
         )
         attachments_val = typer.prompt(
-            "Attachments subfolder inside Obsidian vault",
+            "Per-course attachments subfolder name",
             default=attachments_val,
         )
+        anki_url_val = typer.prompt("AnkiConnect URL", default=anki_url_val)
+        note_type_val = typer.prompt("Default Anki note type", default=note_type_val)
         default_provider = typer.prompt("Default provider", default=default_provider)
         default_model = typer.prompt("Default Gemini model", default=default_model)
         concurrency = typer.prompt("Parallel PDF concurrency", default=concurrency, type=int)
         rpm = typer.prompt("Requests per minute limit (0 = unlimited)", default=rpm, type=int)
-        auto_open = typer.confirm("Auto-open Anki & Obsidian after generating cards?", default=auto_open)
+        auto_sync = typer.confirm(
+            "Auto-sync newly generated flashcards to Anki after `run`?",
+            default=auto_sync,
+        )
+        auto_launch = typer.confirm(
+            "Auto-launch Anki if AnkiConnect is not running?",
+            default=auto_launch,
+        )
 
     wrote_config = False
     if paths.config_file.exists() and not force:
@@ -433,13 +646,15 @@ def init_cmd(
         toml_content = generate_default_config_toml(
             input_root=input_root_val,
             output_root=output_root_val,
-            obsidian_vault=vault_path,
             attachments_dir=attachments_val,
             default_provider=default_provider,
             model=default_model,
             concurrency=max(1, concurrency),
             requests_per_minute=max(0, rpm),
-            auto_open_apps=auto_open,
+            auto_sync=auto_sync,
+            auto_launch_anki=auto_launch,
+            anki_connect_url=anki_url_val,
+            anki_note_type=note_type_val,
         )
         paths.config_file.write_text(toml_content, encoding="utf-8", newline="\n")
         wrote_config = True
@@ -478,7 +693,8 @@ def init_cmd(
     console.print(key_table)
     if wrote_config:
         console.print(
-            f"\n[dim]Tip: Set your API key in environment or {paths.config_dir / '.env'}[/dim]"
+            f"\n[dim]Tip: Set your API key in environment or {paths.config_dir / '.env'}, "
+            f"and ensure AnkiConnect (add-on {ANKICONNECT_ADDON_CODE}) is installed in Anki.[/dim]"
         )
 
 
@@ -585,15 +801,40 @@ def run_cmd(
         bool,
         typer.Option("--dry-run", help="Preview PDFs and chunk counts without API/disk writes."),
     ] = False,
-    open_apps: Annotated[
+    sync: Annotated[
         Optional[bool],
         typer.Option(
-            "--open/--no-open",
-            help="Auto-launch Anki and Obsidian after generating flashcards.",
+            "--sync/--no-sync",
+            help="Sync newly generated .md flashcards directly to Anki after generation.",
+        ),
+    ] = None,
+    launch_anki: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--launch-anki/--no-launch-anki",
+            help="Auto-launch Anki if AnkiConnect is not reachable during sync.",
+        ),
+    ] = None,
+    delete_removed: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--delete/--no-delete",
+            help="Delete Anki notes removed from local .md files during sync.",
+        ),
+    ] = None,
+    anki_url: Annotated[
+        Optional[str],
+        typer.Option("--anki-url", help="Override AnkiConnect URL (default http://127.0.0.1:8765)."),
+    ] = None,
+    ankiweb_sync: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--ankiweb-sync/--no-ankiweb-sync",
+            help="Trigger AnkiWeb sync after local AnkiConnect sync.",
         ),
     ] = None,
 ) -> None:
-    """Process lecture slide PDFs into Obsidian_to_Anki Markdown flashcards."""
+    """Process lecture slide PDFs into editable Markdown flashcards and sync to Anki."""
     effective_config = config or (ctx.obj or {}).get("config")
     _execute_course(
         config=effective_config,
@@ -616,9 +857,104 @@ def run_cmd(
         rpm=rpm,
         force=force,
         dry_run=dry_run,
-        open_apps=open_apps,
+        sync=sync,
+        launch_anki=launch_anki,
+        delete_removed=delete_removed,
+        anki_url=anki_url,
+        ankiweb_sync=ankiweb_sync,
         is_render=False,
     )
+
+
+@app.command("sync")
+def sync_cmd(
+    ctx: typer.Context,
+    target: Annotated[
+        Optional[Path],
+        typer.Argument(
+            help="Course name under output_root (e.g. 'Stats'), folder path, or single .md file (required unless --profile is set)."
+        ),
+    ] = None,
+    config: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to config.toml."),
+    ] = None,
+    cache_dir: Annotated[
+        Optional[Path],
+        typer.Option("--cache-dir", help="Override cache directory."),
+    ] = None,
+    profile: Annotated[
+        Optional[str],
+        typer.Option("--profile", "-p", help="Named course profile from config.toml."),
+    ] = None,
+    anki_url: Annotated[
+        Optional[str],
+        typer.Option("--anki-url", help="Override AnkiConnect URL (default http://127.0.0.1:8765)."),
+    ] = None,
+    note_type: Annotated[
+        Optional[str],
+        typer.Option("--note-type", help="Override Anki note type name (default Basic)."),
+    ] = None,
+    delete_removed: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--delete/--no-delete",
+            help="Delete Anki notes removed from local .md files (default enabled).",
+        ),
+    ] = None,
+    launch_anki: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--launch-anki/--no-launch-anki",
+            help="Auto-launch Anki if AnkiConnect is not reachable.",
+        ),
+    ] = None,
+    ankiweb_sync: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--ankiweb-sync/--no-ankiweb-sync",
+            help="Trigger AnkiWeb sync after local AnkiConnect sync.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview adds/updates/deletes without modifying Anki or .md files."),
+    ] = False,
+) -> None:
+    """Sync local Markdown flashcard files (and edits) directly to Anki via AnkiConnect."""
+    effective_config = config or (ctx.obj or {}).get("config")
+    paths = get_app_paths(config_override=effective_config, cache_dir_override=cache_dir)
+    load_env_files(paths.config_dir)
+
+    try:
+        app_cfg, _ = load_config(paths.config_file)
+        sync_cfg = resolve_sync_config(
+            app_cfg,
+            paths,
+            target=target,
+            profile_name=profile,
+            anki_connect_url=anki_url,
+            anki_note_type=note_type,
+            auto_launch_anki=launch_anki,
+            delete_removed_cards=delete_removed,
+            ankiweb_sync=ankiweb_sync,
+            dry_run=dry_run,
+        )
+    except ConfigError as exc:
+        err_console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_sync_header(sync_cfg)
+
+    try:
+        sync_summary = _execute_sync_with_progress(sync_cfg)
+    except (FileNotFoundError, NotADirectoryError, ValueError, AnkiConnectError) as exc:
+        err_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_sync_summary(sync_summary)
+    if sync_summary.failed > 0:
+        raise typer.Exit(code=1)
 
 
 @app.command("render")
@@ -668,11 +1004,36 @@ def render_cmd(
         bool,
         typer.Option("--dry-run", help="Preview cached re-renders without writing files."),
     ] = False,
-    open_apps: Annotated[
+    sync: Annotated[
+        bool,
+        typer.Option(
+            "--sync/--no-sync",
+            help="Also sync re-rendered .md files to Anki (disabled by default).",
+        ),
+    ] = False,
+    launch_anki: Annotated[
         Optional[bool],
         typer.Option(
-            "--open/--no-open",
-            help="Auto-launch Anki and Obsidian after rendering.",
+            "--launch-anki/--no-launch-anki",
+            help="Auto-launch Anki if AnkiConnect is not reachable when --sync is used.",
+        ),
+    ] = None,
+    delete_removed: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--delete/--no-delete",
+            help="Delete Anki notes removed from local .md files when --sync is used.",
+        ),
+    ] = None,
+    anki_url: Annotated[
+        Optional[str],
+        typer.Option("--anki-url", help="Override AnkiConnect URL (default http://127.0.0.1:8765)."),
+    ] = None,
+    ankiweb_sync: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--ankiweb-sync/--no-ankiweb-sync",
+            help="Trigger AnkiWeb sync after local AnkiConnect sync when --sync is used.",
         ),
     ] = None,
 ) -> None:
@@ -688,7 +1049,11 @@ def render_cmd(
         flat_deck=flat_deck,
         images=images,
         dry_run=dry_run,
-        open_apps=open_apps,
+        sync=sync,
+        launch_anki=launch_anki,
+        delete_removed=delete_removed,
+        anki_url=anki_url,
+        ankiweb_sync=ankiweb_sync,
         is_render=True,
     )
 
@@ -751,8 +1116,10 @@ def profiles_cmd(
     exists_label = "loaded" if cfg_path.exists() else "defaults (not yet created)"
     console.print(f"[bold]Config file:[/bold] {cfg_path} ({exists_label})")
     console.print(f"[bold]Input root:[/bold] {app_cfg.general.input_root or '(not set)'}")
-    console.print(f"[bold]Obsidian vault:[/bold] {app_cfg.general.obsidian_vault or '(not set)'}")
-    console.print(f"[bold]Output root:[/bold] {app_cfg.general.output_root or '(vault root)'}")
+    console.print(f"[bold]Output root:[/bold] {app_cfg.general.output_root or '(not set)'}")
+    console.print(f"[bold]Attachments dir:[/bold] {app_cfg.general.attachments_dir}")
+    console.print(f"[bold]AnkiConnect URL:[/bold] {app_cfg.general.anki_connect_url}")
+    console.print(f"[bold]Auto-sync:[/bold] {'enabled' if app_cfg.general.auto_sync else 'disabled'}")
 
     prof_table = Table(title="Course Profiles")
     prof_table.add_column("Profile", style="bold cyan")
@@ -770,7 +1137,7 @@ def profiles_cmd(
             default_out = (
                 f"({app_cfg.general.output_root}/<course>)"
                 if app_cfg.general.output_root.strip()
-                else "(vault/deck)"
+                else "(unset)"
             )
             prof_table.add_row(
                 name,

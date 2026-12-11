@@ -38,8 +38,7 @@ def _make_config(
     return ResolvedRunConfig(
         input_dir=input_dir,
         output_dir=output_dir,
-        obsidian_vault=tmp_path / "Vault",
-        attachments_dir=tmp_path / "Vault" / "attachments",
+        attachments_dir=output_dir / "attachments",
         deck="BioChem",
         deck_mode="subdeck",
         preset=preset,
@@ -49,9 +48,16 @@ def _make_config(
         slide_image_dpi=72,
         concurrency=concurrency,
         requests_per_minute=0,
-        auto_open_apps=False,
+        auto_sync=False,
+        auto_launch_anki=False,
+        delete_removed_cards=True,
         anki_cmd="",
-        obsidian_cmd="",
+        anki_connect_url="http://127.0.0.1:8765",
+        anki_connect_api_key="",
+        anki_note_type="Basic",
+        anki_front_field="Front",
+        anki_back_field="Back",
+        ankiweb_sync=False,
         force=False,
         dry_run=dry_run,
         cache_dir=tmp_path / "cache",
@@ -110,10 +116,11 @@ def test_multichunk_page_offset_and_previous_questions_flow(tmp_path: Path) -> N
 
     md_text = (out_dir / "01_LongLecture.md").read_text(encoding="utf-8")
     # Chunk 2 returned chunk-relative slide_page=2 -> normalized to Slide 12!
+    assert "deck: BioChem::01_LongLecture" in md_text
     assert "*(Slide 1)*" in md_text
     assert "*(Slide 12)*" in md_text
     assert "*(Slide 21)*" in md_text
-    assert "![[BioChem_01_LongLecture_slide_12.png]]" in md_text
+    assert "![Slide 12](attachments/BioChem_01_LongLecture_slide_12.png)" in md_text
     assert (cfg.attachments_dir / "BioChem_01_LongLecture_slide_12.png").is_file()
     assert events[0].kind == "run_started"
     assert events[-1].kind == "run_finished"

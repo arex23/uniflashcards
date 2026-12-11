@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "uniflashcards"
 version = "0.1.0"
-description = "Turn university lecture slide PDFs into Obsidian_to_Anki flashcards using AI."
+description = "Turn university lecture slide PDFs into editable Markdown flashcards and sync them directly to Anki."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -19,6 +19,8 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "tenacity>=8.3.0",
     "tomli-w>=1.0.0",
+    "markdown-it-py>=3.0.0",
+    "pyyaml>=6.0.0",
 ]
 
 [project.scripts]

@@ -7,7 +7,8 @@ import os
 import sqlite3
 import tempfile
 import threading
-from datetime import datetime
+from collections.abc import Iterable
+from datetime import datetime, timezone
 from pathlib import Path
 
 from uniflashcards.models import CacheRecord, LectureDeck
@@ -58,6 +59,26 @@ class FlashcardCache:
                         card_count INTEGER NOT NULL,
                         created_at TEXT NOT NULL,
                         output_md_path TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS synced_notes (
+                        md_path TEXT NOT NULL,
+                        note_id INTEGER NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (md_path, note_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS synced_media (
+                        anki_filename TEXT PRIMARY KEY,
+                        sha256 TEXT NOT NULL,
+                        source_path TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
                     )
                     """
                 )
@@ -227,5 +248,76 @@ class FlashcardCache:
                     "SELECT * FROM cache_records ORDER BY created_at DESC"
                 ).fetchall()
                 return [self._row_to_record(row) for row in rows]
+            finally:
+                conn.close()
+
+    def get_synced_note_ids(self, md_path: Path) -> set[int]:
+        """Return previously synced Anki note IDs recorded for `md_path`."""
+        resolved = str(md_path.resolve())
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT note_id FROM synced_notes WHERE md_path = ?",
+                    (resolved,),
+                ).fetchall()
+                return {int(row["note_id"]) for row in rows}
+            finally:
+                conn.close()
+
+    def replace_synced_note_ids(self, md_path: Path, note_ids: Iterable[int]) -> None:
+        """Replace the set of synced Anki note IDs tracked for `md_path`."""
+        resolved = str(md_path.resolve())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        unique_ids = sorted({int(nid) for nid in note_ids})
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM synced_notes WHERE md_path = ?", (resolved,))
+                if unique_ids:
+                    conn.executemany(
+                        "INSERT INTO synced_notes (md_path, note_id, updated_at) VALUES (?, ?, ?)",
+                        [(resolved, nid, now_iso) for nid in unique_ids],
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def get_synced_media_sha256(self, anki_filename: str) -> str | None:
+        """Return the last uploaded SHA-256 digest for `anki_filename`, or None."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT sha256 FROM synced_media WHERE anki_filename = ?",
+                    (anki_filename,),
+                ).fetchone()
+                return str(row["sha256"]) if row is not None else None
+            finally:
+                conn.close()
+
+    def record_synced_media(
+        self,
+        anki_filename: str,
+        sha256: str,
+        source_path: Path,
+    ) -> None:
+        """Record the SHA-256 digest of a media asset uploaded to Anki."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO synced_media (anki_filename, sha256, source_path, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(anki_filename) DO UPDATE SET
+                        sha256 = excluded.sha256,
+                        source_path = excluded.source_path,
+                        updated_at = excluded.updated_at
+                    """,
+                    (anki_filename, sha256, str(source_path), now_iso),
+                )
+                conn.commit()
             finally:
                 conn.close()

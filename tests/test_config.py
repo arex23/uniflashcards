@@ -1,4 +1,4 @@
-"""Tests for configuration loading, saving, paths, and run-resolution precedence."""
+"""Tests for configuration loading, saving, paths, and run/sync resolution precedence."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from uniflashcards.config import (
     load_config,
     load_env_files,
     resolve_run_config,
+    resolve_sync_config,
     save_config,
 )
 
@@ -25,10 +26,14 @@ def test_config_toml_roundtrip(tmp_path: Path) -> None:
     cfg_path = tmp_path / "nested" / "config.toml"
     cfg = AppConfig(
         general=GeneralConfig(
-            obsidian_vault=str(tmp_path / "Vault"),
+            output_root=str(tmp_path / "Flashcards"),
             concurrency=4,
             requests_per_minute=10,
-            auto_open_apps=False,
+            auto_sync=False,
+            auto_launch_anki=False,
+            delete_removed_cards=False,
+            anki_connect_url="http://127.0.0.1:8765",
+            anki_note_type="Basic",
         ),
         providers={
             "gemini": ProviderConfig(model="gemini-2.5-pro", max_pages_per_chunk=15),
@@ -56,10 +61,32 @@ def test_config_toml_roundtrip(tmp_path: Path) -> None:
     assert loaded_path == cfg_path.resolve()
     assert loaded.general.concurrency == 4
     assert loaded.general.requests_per_minute == 10
-    assert loaded.general.auto_open_apps is False
+    assert loaded.general.auto_sync is False
+    assert loaded.general.auto_launch_anki is False
+    assert loaded.general.delete_removed_cards is False
     assert loaded.providers["gemini"].model == "gemini-2.5-pro"
     assert loaded.providers["deepseek"].input_mode == "text"
     assert loaded.profiles["epigenomics"].preset == "genomics"
+
+
+def test_legacy_obsidian_keys_in_toml_are_ignored(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "legacy.toml"
+    cfg_path.write_text(
+        """[general]
+input_root = "/tmp/Uni"
+output_root = "/tmp/Flashcards"
+obsidian_vault = "/tmp/OldObsidianVault"
+obsidian_cmd = "obsidian"
+auto_open_apps = true
+default_provider = "gemini"
+""",
+        encoding="utf-8",
+    )
+    loaded, _ = load_config(cfg_path)
+    assert loaded.general.input_root == "/tmp/Uni"
+    assert loaded.general.output_root == "/tmp/Flashcards"
+    assert loaded.general.attachments_dir == "attachments"
+    assert loaded.general.auto_sync is True
 
 
 def test_provider_config_validation() -> None:
@@ -119,15 +146,15 @@ def test_load_env_files_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_resolve_run_config_precedence_and_errors(tmp_path: Path) -> None:
-    vault = tmp_path / "ObsidianVault"
+    out_root = tmp_path / "Flashcards"
     slides = tmp_path / "Slides"
     slides.mkdir()
-    vault.mkdir()
+    out_root.mkdir()
 
     cfg = AppConfig(
         general=GeneralConfig(
-            obsidian_vault=str(vault),
-            attachments_dir="attachments/uniflashcards",
+            output_root=str(out_root),
+            attachments_dir="attachments",
             concurrency=3,
             default_provider="gemini",
         ),
@@ -174,8 +201,8 @@ def test_resolve_run_config_precedence_and_errors(tmp_path: Path) -> None:
     )
 
     assert resolved.input_dir == slides.resolve()
-    assert resolved.output_dir == (vault / "University" / "Epigenomics").resolve()
-    assert resolved.attachments_dir == (vault / "attachments" / "uniflashcards").resolve()
+    assert resolved.output_dir == (out_root / "University" / "Epigenomics").resolve()
+    assert resolved.attachments_dir == (out_root / "University" / "Epigenomics" / "attachments").resolve()
     assert resolved.deck == "Epigenomics"
     assert resolved.deck_mode == "flat"
     assert resolved.preset == "genomics"
@@ -198,15 +225,83 @@ def test_resolve_run_config_precedence_and_errors(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="Unknown provider"):
         resolve_run_config(cfg, paths, input_dir=slides, provider_name="unknown")
 
-    # Missing both obsidian_vault and --out-dir
-    no_vault_cfg = AppConfig()
+    # Missing both output_root and --out-dir
+    no_out_cfg = AppConfig()
     with pytest.raises(ConfigError, match="No output directory"):
-        resolve_run_config(no_vault_cfg, paths, input_dir=slides)
+        resolve_run_config(no_out_cfg, paths, input_dir=slides)
 
-    # --out-dir works without obsidian_vault and puts attachments under out_dir
-    out_only = resolve_run_config(no_vault_cfg, paths, input_dir=slides, out_dir=tmp_path / "out")
+    # --out-dir works without output_root and puts attachments under out_dir
+    out_only = resolve_run_config(no_out_cfg, paths, input_dir=slides, out_dir=tmp_path / "out")
     assert out_only.output_dir == (tmp_path / "out").resolve()
-    assert out_only.attachments_dir == (tmp_path / "out" / "attachments" / "uniflashcards").resolve()
+    assert out_only.attachments_dir == (tmp_path / "out" / "attachments").resolve()
+
+
+def test_resolve_sync_config_targets(tmp_path: Path) -> None:
+    out_root = tmp_path / "Flashcards"
+    stats_dir = out_root / "Stats"
+    epi_dir = out_root / "University" / "Epigenomics"
+    stats_dir.mkdir(parents=True)
+    epi_dir.mkdir(parents=True)
+    md_file = stats_dir / "01_Intro.md"
+    md_file.write_text("---\ndeck: Stats::01_Intro\n---\n", encoding="utf-8")
+
+    cfg = AppConfig(
+        general=GeneralConfig(
+            output_root=str(out_root),
+            attachments_dir="attachments",
+            anki_connect_url="http://127.0.0.1:8765",
+            delete_removed_cards=True,
+        ),
+        profiles={
+            "epi": ProfileConfig(
+                output_subdir="University/Epigenomics",
+                deck="Epigenomics",
+            )
+        },
+    )
+    paths = get_app_paths(
+        config_override=tmp_path / "cfg" / "config.toml",
+        cache_dir_override=tmp_path / "cache",
+    )
+
+    # Missing target & profile raises ConfigError
+    with pytest.raises(ConfigError, match="course name, Markdown file/folder path, or --profile"):
+        resolve_sync_config(cfg, paths)
+
+    # Course shorthand (case-insensitive) against output_root
+    by_course = resolve_sync_config(cfg, paths, target=Path("stats"))
+    assert by_course.target_path == stats_dir.resolve()
+    assert by_course.attachments_dir == (stats_dir / "attachments").resolve()
+
+    # Single .md file path
+    by_file = resolve_sync_config(cfg, paths, target=md_file)
+    assert by_file.target_path == md_file.resolve()
+    assert by_file.attachments_dir == (stats_dir / "attachments").resolve()
+
+    # Explicit folder path + CLI overrides
+    by_folder = resolve_sync_config(
+        cfg,
+        paths,
+        target=epi_dir,
+        anki_connect_url="http://127.0.0.1:9999",
+        anki_note_type="BasicCustom",
+        auto_launch_anki=False,
+        delete_removed_cards=False,
+        ankiweb_sync=True,
+        dry_run=True,
+    )
+    assert by_folder.target_path == epi_dir.resolve()
+    assert by_folder.anki_connect_url == "http://127.0.0.1:9999"
+    assert by_folder.anki_note_type == "BasicCustom"
+    assert by_folder.auto_launch_anki is False
+    assert by_folder.delete_removed_cards is False
+    assert by_folder.ankiweb_sync is True
+    assert by_folder.dry_run is True
+
+    # Profile resolution
+    by_profile = resolve_sync_config(cfg, paths, profile_name="epi")
+    assert by_profile.target_path == epi_dir.resolve()
+    assert by_profile.attachments_dir == (epi_dir / "attachments").resolve()
 
 
 def test_malformed_toml_raises_config_error(tmp_path: Path) -> None:
@@ -219,17 +314,18 @@ def test_malformed_toml_raises_config_error(tmp_path: Path) -> None:
 def test_generate_default_config_toml_parses_cleanly(tmp_path: Path) -> None:
     toml_str = generate_default_config_toml(
         input_root="/tmp/Uni",
-        output_root="Flashcards/Active",
-        obsidian_vault="/tmp/MyVault",
-        attachments_dir="Media/uniflashcards",
+        output_root="/tmp/Flashcards",
+        attachments_dir="attachments",
+        anki_connect_url="http://127.0.0.1:8765",
     )
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(toml_str, encoding="utf-8")
     loaded, _ = load_config(cfg_path)
     assert loaded.general.input_root == "/tmp/Uni"
-    assert loaded.general.output_root == "Flashcards/Active"
-    assert loaded.general.obsidian_vault == "/tmp/MyVault"
-    assert loaded.general.attachments_dir == "Media/uniflashcards"
+    assert loaded.general.output_root == "/tmp/Flashcards"
+    assert loaded.general.attachments_dir == "attachments"
+    assert loaded.general.anki_connect_url == "http://127.0.0.1:8765"
+    assert loaded.general.auto_sync is True
     assert "gemini" in loaded.providers
     assert loaded.providers["gemini"].fallback_on_transient is False
     assert loaded.providers["gemini"].request_timeout_seconds == 120
@@ -237,21 +333,20 @@ def test_generate_default_config_toml_parses_cleanly(tmp_path: Path) -> None:
 
 def test_course_shorthand_and_explicit_target_required(tmp_path: Path) -> None:
     uni = tmp_path / "Uni"
-    vault = tmp_path / "Vault1" / "UniVault"
+    out_root = tmp_path / "Flashcards"
     stats = uni / "Stats"
     past_exam = uni / "PastExam"
     stats.mkdir(parents=True)
     past_exam.mkdir(parents=True)
-    vault.mkdir(parents=True)
+    out_root.mkdir(parents=True)
     (stats / "01.pdf").write_bytes(b"%PDF-1.4")
     (past_exam / "old.pdf").write_bytes(b"%PDF-1.4")
 
     cfg = AppConfig(
         general=GeneralConfig(
             input_root=str(uni),
-            output_root="Flashcards/Active",
-            obsidian_vault=str(vault),
-            attachments_dir="Media/uniflashcards",
+            output_root=str(out_root),
+            attachments_dir="attachments",
         ),
         profiles={"stats": ProfileConfig(preset="statistics")},
     )
@@ -264,12 +359,12 @@ def test_course_shorthand_and_explicit_target_required(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="course name, input directory, or --profile is required"):
         resolve_run_config(cfg, paths)
 
-    # Exact and case-insensitive shorthand resolve to Uni/Stats -> Flashcards/Active/Stats and attach [profiles.stats]
+    # Exact and case-insensitive shorthand resolve to Uni/Stats -> Flashcards/Stats and attach [profiles.stats]
     for name in ("Stats", "stats"):
         resolved = resolve_run_config(cfg, paths, input_dir=Path(name))
         assert resolved.input_dir == stats.resolve()
-        assert resolved.output_dir == (vault / "Flashcards" / "Active" / "Stats").resolve()
-        assert resolved.attachments_dir == (vault / "Media" / "uniflashcards").resolve()
+        assert resolved.output_dir == (out_root / "Stats").resolve()
+        assert resolved.attachments_dir == (out_root / "Stats" / "attachments").resolve()
         assert resolved.preset == "statistics"
 
     # Another folder without a matching profile uses output_root/<Course> and default preset
@@ -277,7 +372,8 @@ def test_course_shorthand_and_explicit_target_required(tmp_path: Path) -> None:
     bio_dir.mkdir()
     resolved_bio = resolve_run_config(cfg, paths, input_dir=Path("Bio"))
     assert resolved_bio.input_dir == bio_dir.resolve()
-    assert resolved_bio.output_dir == (vault / "Flashcards" / "Active" / "Bio").resolve()
+    assert resolved_bio.output_dir == (out_root / "Bio").resolve()
+    assert resolved_bio.attachments_dir == (out_root / "Bio" / "attachments").resolve()
     assert resolved_bio.preset == "default"
 
 
@@ -287,7 +383,7 @@ def test_fallback_models_toml_roundtrip_and_precedence(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
 
     cfg = AppConfig(
-        general=GeneralConfig(obsidian_vault=str(tmp_path / "Vault")),
+        general=GeneralConfig(output_root=str(tmp_path / "Flashcards")),
         providers={
             "gemini": ProviderConfig(
                 model="gemini-4-hydrogen",
@@ -330,7 +426,7 @@ def test_fallback_on_transient_and_timeout_precedence(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
 
     cfg = AppConfig(
-        general=GeneralConfig(obsidian_vault=str(tmp_path / "Vault")),
+        general=GeneralConfig(output_root=str(tmp_path / "Flashcards")),
         providers={
             "gemini": ProviderConfig(
                 model="gemini-3.8-flash",
@@ -370,7 +466,7 @@ def test_thinking_image_dpi_and_provider_rpm_precedence(tmp_path: Path) -> None:
 
     cfg = AppConfig(
         general=GeneralConfig(
-            obsidian_vault=str(tmp_path / "Vault"),
+            output_root=str(tmp_path / "Flashcards"),
             concurrency=4,
             requests_per_minute=0,
             default_provider="mimo",
@@ -432,5 +528,3 @@ def test_thinking_image_dpi_and_provider_rpm_precedence(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="--image-dpi"):
         resolve_run_config(loaded, paths, input_dir=slides, image_dpi=10)
-
-
