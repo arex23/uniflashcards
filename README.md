@@ -1,6 +1,6 @@
 # UniFlashcards
 
-UniFlashcards turns folders of university lecture slide PDFs into clean, locally editable Markdown (`.md`) flashcards and uploads them directly into **Anki** on **Linux**, **macOS**, and **Windows**. You can study in any language, review or tweak cards in your favorite text editor anytime, and re-sync your edits straight to Anki with one command. No Obsidian or third-party sync plugins are needed.
+UniFlashcards turns folders of university lecture slide PDFs into clean, locally editable Markdown (`.md`) flashcards and uploads them directly into **Anki** on **Linux**, **macOS**, and **Windows**. You can study in any language, review or tweak cards in your favorite text editor anytime, and re-sync your edits straight to Anki with one command.
 
 ---
 
