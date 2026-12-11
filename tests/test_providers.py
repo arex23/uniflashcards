@@ -727,3 +727,62 @@ def test_gemini_thinking_config_and_unsupported_fallback(tmp_path: Path) -> None
     assert getattr(seen_configs[0], "thinking_config") is not None
     assert getattr(seen_configs[1], "thinking_config") is None
 
+
+def test_providers_propagate_language_and_include_tags_and_override_legacy_prompt(
+    tmp_path: Path,
+) -> None:
+    from uniflashcards.prompts import apply_prompt_options
+
+    pdf = _make_pdf(tmp_path / "lec.pdf", pages=1)
+    chunk = PdfChunk(chunk_index=1, start_page=1, end_page=1, total_pages=1, pdf_bytes=pdf.read_bytes())
+
+    legacy_prompt = "Rule 1: ALWAYS write flashcards in English and provide 1-3 tags."
+    overridden = apply_prompt_options(legacy_prompt, language="Italian", include_tags=False)
+    assert "Runtime Output Settings" in overridden
+    assert "Italian" in overridden
+    assert "DISABLED" in overridden
+
+    seen_gemini_contents: list[list[object]] = []
+
+    class FakeGeminiModels:
+        def generate_content(self, *, model: str, contents: list[object], config: object) -> object:
+            seen_gemini_contents.append(contents)
+            batch = FlashcardBatch(cards=[Flashcard(front="Q?", back="A", slide_page=1)])
+            return SimpleNamespace(parsed=batch, text=batch.model_dump_json())
+
+    gem = GeminiProvider(
+        ProviderConfig(type="gemini", model="gemini-3.5-flash-lite"),
+        client=SimpleNamespace(models=FakeGeminiModels(), files=SimpleNamespace()),
+        language="Italian",
+        include_tags=False,
+    )
+    gem.generate_cards_for_chunk(pdf_path=pdf, chunk=chunk, system_prompt=overridden, previous_questions=[])
+    gem_user_prompt = str(seen_gemini_contents[0][1])
+    assert "in Italian" in gem_user_prompt
+
+    seen_openai_messages: list[list[dict[str, object]]] = []
+
+    class FakeOpenAICompletions:
+        def create(self, **kwargs: object) -> object:
+            seen_openai_messages.append(kwargs["messages"])  # type: ignore[arg-type]
+            payload = json.dumps({"cards": [{"front": "Q?", "back": "A", "slide_page": 1, "tags": []}]})
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=payload))])
+
+    oa = OpenAICompatProvider(
+        ProviderConfig(
+            type="openai_compat",
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-chat",
+            api_key_env="",
+            input_mode="text",
+        ),
+        client=SimpleNamespace(chat=SimpleNamespace(completions=FakeOpenAICompletions())),
+        language="auto",
+        include_tags=False,
+    )
+    oa.generate_cards_for_chunk(pdf_path=pdf, chunk=chunk, system_prompt="Sys", previous_questions=[])
+    oa_user_prompt = str(seen_openai_messages[0][1]["content"])
+    assert "same language as the lecture slides" in oa_user_prompt
+    assert '"tags": []' in oa_user_prompt
+
+

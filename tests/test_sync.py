@@ -231,8 +231,9 @@ def test_sync_full_lifecycle_edit_delete_recreate_and_idempotency(tmp_path: Path
     slide_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
 
     md_path = course_dir / "01_Chromatin.md"
-    # Also create a .bak file that must be ignored by discover_markdown_files
+    # Also create a .bak file and a macOS AppleDouble ._ file that must be ignored
     (course_dir / "01_Chromatin.md.20260101_000000.bak").write_text("backup", encoding="utf-8")
+    (course_dir / "._01_Chromatin.md").write_bytes(b"\x00\x05\x16\x07appledouble")
 
     md_path.write_text(
         """---

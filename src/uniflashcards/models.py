@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -11,12 +12,12 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 
-_INVALID_TAG_CHARS_RE = re.compile(r"[^a-z0-9_]+")
+_INVALID_TAG_CHARS_RE = re.compile(r"[^\w]+")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
 
 def _normalize_tag_value(raw: str) -> str:
-    cleaned = raw.strip().lstrip("#").lower()
+    cleaned = unicodedata.normalize("NFC", raw).strip().lstrip("#").lower()
     cleaned = _INVALID_TAG_CHARS_RE.sub("_", cleaned)
     cleaned = _MULTI_UNDERSCORE_RE.sub("_", cleaned).strip("_")
     return cleaned
@@ -82,6 +83,7 @@ class LectureDeck(BaseModel):
     provider: str
     model: str
     preset: str
+    language: str = "English"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     cards: list[Flashcard] = Field(default_factory=list)
 

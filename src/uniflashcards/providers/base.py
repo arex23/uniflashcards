@@ -343,6 +343,9 @@ def create_provider(
     rate_limiter: RateLimiter | None = None,
     on_fallback: FallbackCallback | None = None,
     on_retry: RetryCallback | None = None,
+    *,
+    language: str = "English",
+    include_tags: bool = True,
 ) -> FlashcardProvider:
     """Instantiate the configured FlashcardProvider by config.type."""
     limiter = rate_limiter if rate_limiter is not None else RateLimiter(0)
@@ -355,6 +358,8 @@ def create_provider(
             provider_name=name,
             on_fallback=on_fallback,
             on_retry=on_retry,
+            language=language,
+            include_tags=include_tags,
         )
     if config.type == "openai_compat":
         from uniflashcards.providers.openai_compat import OpenAICompatProvider
@@ -365,5 +370,7 @@ def create_provider(
             provider_name=name,
             on_fallback=on_fallback,
             on_retry=on_retry,
+            language=language,
+            include_tags=include_tags,
         )
     raise ProviderError(f"Unsupported provider type: {config.type}")

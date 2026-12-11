@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -88,6 +89,8 @@ class GeneralConfig(BaseModel):
     output_root: str = ""
     attachments_dir: str = "attachments"
     deck_mode: Literal["subdeck", "flat"] = "subdeck"
+    language: str = "English"
+    include_tags: bool = True
     embed_visual_slides: bool = True
     slide_image_dpi: int = Field(default=150, ge=50, le=600)
     concurrency: int = Field(default=4, ge=1, le=32)
@@ -103,6 +106,12 @@ class GeneralConfig(BaseModel):
     anki_back_field: str = "Back"
     ankiweb_sync: bool = False
     default_provider: str = "gemini"
+
+    @field_validator("language")
+    @classmethod
+    def _clean_language(cls, value: str) -> str:
+        cleaned = value.strip()
+        return cleaned or "English"
 
 
 def _clean_model_list(values: list[str]) -> list[str]:
@@ -160,6 +169,8 @@ class ProfileConfig(BaseModel):
     deck: str = ""
     preset: str = "default"
     deck_mode: Literal["subdeck", "flat"] | None = None
+    language: str | None = None
+    include_tags: bool | None = None
     provider: str | None = None
     model: str | None = None
     fallback_models: list[str] | None = None
@@ -168,6 +179,14 @@ class ProfileConfig(BaseModel):
     image_dpi: int | None = Field(default=None, ge=50, le=400)
     thinking: bool | None = None
     embed_visual_slides: bool | None = None
+
+    @field_validator("language")
+    @classmethod
+    def _clean_profile_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("fallback_models")
     @classmethod
@@ -242,6 +261,8 @@ def generate_default_config_toml(
     input_root: str = "",
     output_root: str = "",
     attachments_dir: str = "attachments",
+    language: str = "English",
+    include_tags: bool = True,
     default_provider: str = "gemini",
     model: str = "gemini-3.5-flash-lite",
     fallback_models: list[str] | None = None,
@@ -257,6 +278,8 @@ def generate_default_config_toml(
     auto_sync_str = "true" if auto_sync else "false"
     auto_launch_str = "true" if auto_launch_anki else "false"
     delete_removed_str = "true" if delete_removed_cards else "false"
+    include_tags_str = "true" if include_tags else "false"
+    clean_language = language.strip() or "English"
     cleaned_fallbacks = _clean_model_list(fallback_models or [])
     fallback_items = ", ".join(_toml_quote(m) for m in cleaned_fallbacks)
     return f"""[general]
@@ -264,6 +287,8 @@ input_root = {_toml_quote(input_root)}                  # folder containing per-
 output_root = {_toml_quote(output_root)}                # root folder for generated course flashcard folders (e.g. ~/Documents/Flashcards)
 attachments_dir = {_toml_quote(attachments_dir)}   # per-course subfolder for slide PNGs
 deck_mode = "subdeck"                           # "subdeck" (Course::Lesson) or "flat" (Course)
+language = {_toml_quote(clean_language)}                  # card language (e.g. "English", "Italian", "Spanish", or "auto" to match slides)
+include_tags = {include_tags_str}                        # set false to omit tags from generated flashcards
 embed_visual_slides = true
 slide_image_dpi = 150
 concurrency = {concurrency}
@@ -332,6 +357,8 @@ class ResolvedRunConfig:
     attachments_dir: Path
     deck: str
     deck_mode: Literal["subdeck", "flat"]
+    language: str
+    include_tags: bool
     preset: str
     provider_name: str
     provider: ProviderConfig
@@ -378,6 +405,11 @@ def _expand_path(value: str | Path) -> Path:
     return Path(os.path.expanduser(str(value)))
 
 
+def _norm_name(value: str) -> str:
+    """Normalize Unicode case/composition (NFC vs macOS NFD) for cross-OS name matching."""
+    return unicodedata.normalize("NFC", value).lower()
+
+
 def _find_course_child(root: Path, course_name: str) -> Path | None:
     """Find a direct subdirectory under `root` matching `course_name` (exact or case-insensitive)."""
     if not course_name or not root.is_dir():
@@ -385,21 +417,21 @@ def _find_course_child(root: Path, course_name: str) -> Path | None:
     exact = root / course_name
     if exact.is_dir():
         return exact.resolve()
-    target = course_name.lower()
+    target = _norm_name(course_name)
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if entry.is_dir() and entry.name.lower() == target:
+        if entry.is_dir() and _norm_name(entry.name) == target:
             return entry.resolve()
     return None
 
 
 def find_matching_profile(config: AppConfig, course_dir: Path) -> str | None:
     """Find a configured profile matching `course_dir` by name, deck, or input_dir."""
-    course_name_lower = course_dir.name.lower()
+    course_name_lower = _norm_name(course_dir.name)
     resolved_course = course_dir.resolve()
     for name, prof in config.profiles.items():
-        if name.lower() == course_name_lower:
+        if _norm_name(name) == course_name_lower:
             return name
-        if prof.deck.strip() and prof.deck.strip().lower() == course_name_lower:
+        if prof.deck.strip() and _norm_name(prof.deck.strip()) == course_name_lower:
             return name
         if prof.input_dir.strip():
             try:
@@ -448,6 +480,8 @@ def resolve_run_config(
     out_dir: Path | None = None,
     deck: str | None = None,
     deck_mode: Literal["subdeck", "flat"] | None = None,
+    language: str | None = None,
+    include_tags: bool | None = None,
     preset: str | None = None,
     chunk_size: int | None = None,
     image_dpi: int | None = None,
@@ -625,6 +659,21 @@ def resolve_run_config(
         or (profile.deck_mode if profile and profile.deck_mode else None)
         or config.general.deck_mode
     )
+    resolved_language = (
+        (language.strip() if language else "")
+        or (profile.language.strip() if profile and profile.language else "")
+        or config.general.language.strip()
+        or "English"
+    )
+    resolved_include_tags = (
+        include_tags
+        if include_tags is not None
+        else (
+            profile.include_tags
+            if profile and profile.include_tags is not None
+            else config.general.include_tags
+        )
+    )
     resolved_preset = (
         preset
         or (profile.preset if profile and profile.preset else None)
@@ -682,6 +731,8 @@ def resolve_run_config(
         attachments_dir=resolved_attachments_dir,
         deck=resolved_deck,
         deck_mode=resolved_deck_mode,
+        language=resolved_language,
+        include_tags=resolved_include_tags,
         preset=resolved_preset,
         provider_name=resolved_provider_name,
         provider=resolved_provider,
@@ -756,10 +807,10 @@ def resolve_sync_config(
             if matched_child is not None:
                 resolved_target = matched_child
             else:
-                target_lower = target_str.lower()
+                target_lower = _norm_name(target_str)
                 for prof_key, prof_val in config.profiles.items():
-                    if prof_key.lower() == target_lower or (
-                        prof_val.deck.strip() and prof_val.deck.strip().lower() == target_lower
+                    if _norm_name(prof_key) == target_lower or (
+                        prof_val.deck.strip() and _norm_name(prof_val.deck.strip()) == target_lower
                     ):
                         resolved_target = _resolve_profile_output_dir(
                             prof_key, prof_val, output_root_path

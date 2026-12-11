@@ -111,6 +111,32 @@ Tags: distributions formulas
     assert "![Slide 11](attachments/Epigenomics_03_Histone_Modifications_slide_11.png)" in parsed.cards[1].back_md
     assert parsed.cards[1].tags == ["distributions", "formulas"]
 
+    # include_tags=False omits both frontmatter tags and card Tags lines while staying parseable
+    no_tags_md = format_deck_markdown(
+        deck=deck,
+        deck_name="Epigenomics",
+        deck_mode="subdeck",
+        include_tags=False,
+    )
+    assert "tags:" not in no_tags_md
+    assert "Tags:" not in no_tags_md
+    parsed_no_tags = parse_markdown_text(no_tags_md)
+    assert parsed_no_tags.file_tags == []
+    assert [c.tags for c in parsed_no_tags.cards] == [[], []]
+
+
+def test_unicode_tags_preserved_under_nfc() -> None:
+    import unicodedata
+
+    nfd_word = unicodedata.normalize("NFD", "#Probabilità")
+    card = Flashcard(
+        front="Che cos'è la probabilità?",
+        back="Misura di incertezza.",
+        slide_page=1,
+        tags=[nfd_word, "Übung", "日本語"],
+    )
+    assert card.tags == ["probabilità", "übung", "日本語"]
+
 
 def test_format_empty_deck_has_frontmatter_only() -> None:
     empty_deck = LectureDeck(

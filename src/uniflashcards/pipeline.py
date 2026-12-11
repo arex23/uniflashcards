@@ -26,7 +26,7 @@ from uniflashcards.pdf_utils import (
     render_visual_slides,
     split_pdf_into_chunks,
 )
-from uniflashcards.prompts import load_prompt
+from uniflashcards.prompts import apply_prompt_options, load_prompt
 from uniflashcards.providers.base import (
     FlashcardProvider,
     RateLimiter,
@@ -59,7 +59,11 @@ def discover_pdfs(input_dir: Path) -> list[Path]:
     if not input_dir.is_dir():
         raise NotADirectoryError(f"Input path is not a directory: {input_dir}")
     return sorted(
-        (p for p in input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+        (
+            p
+            for p in input_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".pdf"
+        ),
         key=lambda p: p.name.lower(),
     )
 
@@ -98,6 +102,7 @@ def _render_deck_to_disk(
         deck_name=config.deck,
         deck_mode=config.deck_mode,
         slide_images=slide_image_links,
+        include_tags=config.include_tags,
     )
     _, backup_path = write_markdown_safely(
         output_md_path,
@@ -132,7 +137,11 @@ def run_pipeline(
         return summary
 
     # Validate/load prompt early before starting any worker threads.
-    system_prompt = load_prompt(config.preset, config.prompts_dir)
+    system_prompt = apply_prompt_options(
+        load_prompt(config.preset, config.prompts_dir),
+        language=config.language,
+        include_tags=config.include_tags,
+    )
     manifest_exists = (config.cache_dir / "manifest.sqlite").is_file()
     cache: FlashcardCache | None = (
         FlashcardCache(config.cache_dir) if (not config.dry_run or manifest_exists) else None
@@ -180,6 +189,8 @@ def run_pipeline(
                     rate_limiter=limiter,
                     on_fallback=_on_fallback,
                     on_retry=_on_retry,
+                    language=config.language,
+                    include_tags=config.include_tags,
                 )
             return active_provider
 
@@ -270,6 +281,7 @@ def run_pipeline(
                 provider=prov.provider_name,
                 model=" -> ".join(models_used) if models_used else prov.model_name,
                 preset=config.preset,
+                language=config.language,
                 cards=all_cards,
             )
             assert cache is not None

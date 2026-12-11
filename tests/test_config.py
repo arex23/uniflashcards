@@ -528,3 +528,59 @@ def test_thinking_image_dpi_and_provider_rpm_precedence(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="--image-dpi"):
         resolve_run_config(loaded, paths, input_dir=slides, image_dpi=10)
+
+
+def test_language_include_tags_and_macos_nfc_matching(tmp_path: Path) -> None:
+    import unicodedata
+
+    uni = tmp_path / "Uni"
+    out_root = tmp_path / "Flashcards"
+    # Simulate macOS APFS NFD folder name ("Biologia_Caffè" decomposed)
+    nfd_name = unicodedata.normalize("NFD", "Caffè")
+    nfd_dir = uni / nfd_name
+    nfd_dir.mkdir(parents=True)
+    out_root.mkdir()
+
+    cfg_path = tmp_path / "config.toml"
+    toml_str = generate_default_config_toml(
+        input_root=str(uni),
+        output_root=str(out_root),
+        language="Italian",
+        include_tags=False,
+    )
+    cfg_path.write_text(toml_str, encoding="utf-8")
+    loaded, _ = load_config(cfg_path)
+    assert loaded.general.language == "Italian"
+    assert loaded.general.include_tags is False
+
+    # Blank language normalizes cleanly back to defaults
+    blank_gen = GeneralConfig(language="   ")
+    assert blank_gen.language == "English"
+    blank_prof = ProfileConfig(language="   ")
+    assert blank_prof.language is None
+
+    loaded.profiles["caffè"] = ProfileConfig(language="Spanish", include_tags=True)
+    save_config(loaded, cfg_path)
+    reloaded, _ = load_config(cfg_path)
+    assert reloaded.profiles["caffè"].language == "Spanish"
+    assert reloaded.profiles["caffè"].include_tags is True
+
+    paths = get_app_paths(config_override=cfg_path, cache_dir_override=tmp_path / "cache")
+
+    # NFC CLI input matches NFD folder on disk and profile
+    nfc_arg = Path(unicodedata.normalize("NFC", "Caffè"))
+    resolved_prof = resolve_run_config(reloaded, paths, input_dir=nfc_arg)
+    assert resolved_prof.input_dir == nfd_dir.resolve()
+    assert resolved_prof.language == "Spanish"
+    assert resolved_prof.include_tags is True
+
+    # CLI overrides profile
+    resolved_cli = resolve_run_config(
+        reloaded,
+        paths,
+        input_dir=nfc_arg,
+        language="auto",
+        include_tags=False,
+    )
+    assert resolved_cli.language == "auto"
+    assert resolved_cli.include_tags is False

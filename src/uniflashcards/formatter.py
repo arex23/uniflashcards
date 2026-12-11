@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,7 +20,7 @@ from uniflashcards.models import LectureDeck
 
 ANKI_ID_RE = re.compile(r"<!--\s*ID:\s*(\d+)\s*-->")
 
-_TAG_INVALID_RE = re.compile(r"[^a-z0-9_]+")
+_TAG_INVALID_RE = re.compile(r"[^\w]+")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 _LESSON_STEM_RE = re.compile(
     r"^(?:lecture|lesson|week|ch|chapter)?[\s_-]*(\d{1,3})(?:[\s_-]+(.*))?$",
@@ -64,7 +65,7 @@ class ParsedDeckFile:
 
 def sanitize_tag(value: str) -> str:
     """Convert a string into a safe lowercase underscore-separated Anki tag token."""
-    cleaned = value.strip().lstrip("#").lower()
+    cleaned = unicodedata.normalize("NFC", value).strip().lstrip("#").lower()
     cleaned = _TAG_INVALID_RE.sub("_", cleaned)
     cleaned = _MULTI_UNDERSCORE_RE.sub("_", cleaned).strip("_")
     return cleaned
@@ -198,15 +199,16 @@ def format_deck_markdown(
     deck_name: str,
     deck_mode: Literal["subdeck", "flat"] = "subdeck",
     slide_images: dict[int, str] | None = None,
+    include_tags: bool = True,
 ) -> str:
     """Render a LectureDeck into clean standard Markdown with YAML frontmatter."""
     pdf_stem = Path(deck.source_pdf).stem
     target_deck = derive_target_deck(deck_name, pdf_stem, deck_mode)
-    file_tags = derive_file_tags(deck_name, pdf_stem, deck_mode)
+    file_tags = derive_file_tags(deck_name, pdf_stem, deck_mode) if include_tags else []
     images_map = slide_images or {}
 
     frontmatter: dict[str, Any] = {"deck": target_deck}
-    if file_tags:
+    if include_tags and file_tags:
         frontmatter["tags"] = file_tags
     yaml_text = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).rstrip("\n")
     frontmatter_block = f"---\n{yaml_text}\n---"
@@ -230,7 +232,7 @@ def format_deck_markdown(
             parts.append(f"![Slide {card.slide_page}]({encoded_ref})")
 
         parts.append(f"*(Slide {card.slide_page})*")
-        if card.tags:
+        if include_tags and card.tags:
             parts.append(f"Tags: {' '.join(card.tags)}")
         card_blocks.append("\n\n".join(parts))
 

@@ -21,7 +21,7 @@ class PresetInfo:
 
 _COMMON_CARD_RULES = """\
 Core Rules (follow strictly):
-1. Language: ALWAYS write all flashcard questions, answers, and tags in clear, natural **English**, regardless of the language of the lecture slides.
+1. Language: Write all flashcard questions and answers in clear, natural prose following the Target Language setting provided at the end of these instructions.
 2. Concept Density (NOT 1 card per slide):
    - Extract flashcards by **concept density**, NOT mechanically one card per slide.
    - Emit **0 cards** for title slides, agendas, outlines, section dividers, jokes, administrative announcements, or pure reference lists.
@@ -40,8 +40,7 @@ Core Rules (follow strictly):
 7. Visual Slide Flag (`needs_slide_image`):
    - Set `needs_slide_image: true` ONLY when understanding or verifying the answer genuinely depends on seeing a figure, plot, anatomical/molecular diagram, circuit, tree, or spatial layout on that slide.
    - Set `needs_slide_image: false` for purely textual, conceptual, or formula-only cards.
-8. Tags:
-   - Provide 1 to 3 concise lowercase underscore-separated topic tags per card (e.g., `["chromatin", "histones"]`)."""
+8. Tags: Follow the Card Tags setting provided at the end of these instructions."""
 
 
 BUILTIN_PROMPTS: dict[str, str] = {
@@ -98,7 +97,7 @@ def list_presets(prompts_dir: Path | None = None) -> list[PresetInfo]:
 
     if prompts_dir is not None and prompts_dir.is_dir():
         for file_path in sorted(prompts_dir.iterdir(), key=lambda p: p.name.lower()):
-            if not file_path.is_file() or file_path.suffix.lower() not in {".md", ".txt"}:
+            if file_path.name.startswith(".") or not file_path.is_file() or file_path.suffix.lower() not in {".md", ".txt"}:
                 continue
             stem = file_path.stem
             if stem in BUILTIN_PROMPTS:
@@ -107,6 +106,43 @@ def list_presets(prompts_dir: Path | None = None) -> list[PresetInfo]:
                 presets[stem] = PresetInfo(name=stem, source="custom", path=file_path)
 
     return sorted(presets.values(), key=lambda item: item.name.lower())
+
+
+def apply_prompt_options(
+    base_prompt: str,
+    *,
+    language: str = "English",
+    include_tags: bool = True,
+) -> str:
+    """Append authoritative runtime language and tag directives to a prompt preset."""
+    clean_lang = language.strip() or "English"
+    if clean_lang.lower() == "auto":
+        lang_line = (
+            "- Target Language: Write every flashcard `front` and `back` in the same language "
+            "as the lecture slides, using clear, natural phrasing."
+        )
+    else:
+        lang_line = (
+            f"- Target Language: ALWAYS write every flashcard `front` and `back` in clear, natural "
+            f"**{clean_lang}**, regardless of the language of the lecture slides."
+        )
+
+    if include_tags:
+        tag_line = (
+            "- Card Tags: Provide 1 to 3 concise lowercase underscore-separated topic tags per card "
+            'in `tags` (e.g., ["chromatin", "histones"]).'
+        )
+    else:
+        tag_line = (
+            "- Card Tags: Tags are DISABLED — always set `tags` to an empty list `[]` for every card."
+        )
+
+    return (
+        f"{base_prompt.strip()}\n\n"
+        "Runtime Output Settings (override any conflicting rule above):\n"
+        f"{lang_line}\n"
+        f"{tag_line}"
+    )
 
 
 def load_prompt(preset: str, prompts_dir: Path | None = None) -> str:
@@ -138,8 +174,17 @@ def build_chunk_user_prompt(
     total_pages: int,
     previous_questions: list[str],
     include_json_schema_instructions: bool = False,
+    language: str = "English",
+    include_tags: bool = True,
 ) -> str:
     """Build the per-chunk user instruction prompt with exact page offsets and anti-duplication context."""
+    clean_lang = language.strip() or "English"
+    is_auto = clean_lang.lower() == "auto"
+    lang_phrase = (
+        "in the same language as the lecture slides"
+        if is_auto
+        else f"in {clean_lang}"
+    )
     lines = [
         f"Lecture file: {pdf_filename}",
         f"Original PDF slide range in this chunk: slides {start_page} through {end_page} (out of {total_pages} total slides).",
@@ -149,7 +194,7 @@ def build_chunk_user_prompt(
             f"Always set `slide_page` to the ORIGINAL PDF slide number between {start_page} and {end_page}."
         ),
         (
-            "Generate concise, high-yield English flashcards based on concept density across these slides. "
+            f"Generate concise, high-yield flashcards {lang_phrase} based on concept density across these slides. "
             "Skip redundant worked examples or repetitive exercise/solution galleries whose underlying concept is already covered "
             "(never emit a separate card per example slide in a gallery), while still extracting any generalizable principle, "
             "algorithm, or edge case taught solely through an example. "
@@ -169,6 +214,17 @@ def build_chunk_user_prompt(
             lines.append(f"- {clean_q}")
 
     if include_json_schema_instructions:
+        front_desc = (
+            "string (question in slide language)"
+            if is_auto
+            else f"string ({clean_lang} question)"
+        )
+        back_desc = (
+            "string (answer in slide language, LaTeX $...$ / $$...$$ allowed)"
+            if is_auto
+            else f"string ({clean_lang} answer, LaTeX $...$ / $$...$$ allowed)"
+        )
+        tags_example = '      "tags": ["lowercase_tag"],' if include_tags else '      "tags": [],'
         lines.extend(
             [
                 "",
@@ -176,10 +232,10 @@ def build_chunk_user_prompt(
                 "{",
                 '  "cards": [',
                 "    {",
-                '      "front": "string (English question)",',
-                '      "back": "string (English answer, LaTeX $...$ / $$...$$ allowed)",',
+                f'      "front": "{front_desc}",',
+                f'      "back": "{back_desc}",',
                 f'      "slide_page": {start_page},',
-                '      "tags": ["lowercase_tag"],',
+                tags_example,
                 '      "needs_slide_image": false',
                 "    }",
                 "  ]",

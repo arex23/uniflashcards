@@ -34,6 +34,8 @@ def _make_config(
     concurrency: int = 3,
     dry_run: bool = False,
     preset: str = "default",
+    language: str = "English",
+    include_tags: bool = True,
 ) -> ResolvedRunConfig:
     return ResolvedRunConfig(
         input_dir=input_dir,
@@ -41,6 +43,8 @@ def _make_config(
         attachments_dir=output_dir / "attachments",
         deck="BioChem",
         deck_mode="subdeck",
+        language=language,
+        include_tags=include_tags,
         preset=preset,
         provider_name="mock",
         provider=ProviderConfig(model="mock-v1", max_pages_per_chunk=chunk_size),
@@ -241,7 +245,7 @@ def test_pipeline_emits_model_fallback_and_records_used_model(
 
     monkeypatch.setattr(
         "uniflashcards.pipeline.create_provider",
-        lambda name, cfg, rate_limiter=None, on_fallback=None, on_retry=None: SwitchingProvider(on_fallback),
+        lambda name, cfg, rate_limiter=None, on_fallback=None, on_retry=None, **kw: SwitchingProvider(on_fallback),
     )
 
     events: list[PipelineEvent] = []
@@ -283,7 +287,7 @@ def test_pipeline_emits_retry_events(
 
     monkeypatch.setattr(
         "uniflashcards.pipeline.create_provider",
-        lambda name, cfg, rate_limiter=None, on_fallback=None, on_retry=None: RetryingProvider(on_retry),
+        lambda name, cfg, rate_limiter=None, on_fallback=None, on_retry=None, **kw: RetryingProvider(on_retry),
     )
 
     events: list[PipelineEvent] = []
@@ -296,3 +300,61 @@ def test_pipeline_emits_retry_events(
     assert "gemini-3.8-flash" in retry_events[0].message
     assert "attempt 1/5" in retry_events[0].message
     assert "503" in retry_events[0].message
+
+
+def test_pipeline_skips_macos_appledouble_and_applies_language_and_no_tags(
+    tmp_path: Path,
+) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    _make_pdf(in_dir / "01_Cellula.pdf", pages=2)
+    # macOS Finder / tar resource-fork AppleDouble file must be ignored
+    (in_dir / "._01_Cellula.pdf").write_bytes(b"\x00\x05\x16\x07fakeappledouble")
+
+    seen_prompts: list[str] = []
+
+    class CaptureProvider:
+        provider_name = "mock"
+        model_name = "mock-v1"
+
+        def generate_cards_for_chunk(self, *, pdf_path, chunk, system_prompt, previous_questions):  # type: ignore[no-untyped-def]
+            seen_prompts.append(system_prompt)
+            return [
+                Flashcard(
+                    front="Cos'è il nucleo?",
+                    back="L'organello che contiene il DNA.",
+                    slide_page=1,
+                    tags=["cellula"],
+                )
+            ]
+
+    # 1. Explicit language="Italian" and include_tags=False
+    cfg_it = _make_config(
+        tmp_path / "run_it",
+        in_dir,
+        out_dir,
+        language="Italian",
+        include_tags=False,
+    )
+    summary = run_pipeline(cfg_it, provider=CaptureProvider())
+    assert summary.total_pdfs == 1
+    assert summary.processed == 1
+    assert "Italian" in seen_prompts[0]
+    assert "DISABLED" in seen_prompts[0]
+
+    md_text = (out_dir / "01_Cellula.md").read_text(encoding="utf-8")
+    assert "tags:" not in md_text
+    assert "Tags:" not in md_text
+
+    # 2. language="auto" instructs matching slide language
+    seen_prompts.clear()
+    cfg_auto = _make_config(
+        tmp_path / "run_auto",
+        in_dir,
+        tmp_path / "out_auto",
+        language="auto",
+        include_tags=True,
+    )
+    run_pipeline(cfg_auto, provider=CaptureProvider())
+    assert "same language as the lecture slides" in seen_prompts[0]

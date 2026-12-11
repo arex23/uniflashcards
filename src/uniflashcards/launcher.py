@@ -21,7 +21,12 @@ def _is_macos() -> bool:
 def find_anki_command(override: str = "") -> list[str] | None:
     """Resolve the Anki executable command across Linux, Windows, and macOS."""
     if override.strip():
-        return shlex.split(override.strip(), posix=not _is_windows())
+        parts = shlex.split(override.strip(), posix=not _is_windows())
+        if _is_macos() and len(parts) == 1:
+            expanded = Path(os.path.expanduser(parts[0]))
+            if expanded.suffix.lower() == ".app" and (expanded.is_dir() or not expanded.is_file()):
+                return ["open", "-a", str(expanded)]
+        return parts
 
     on_path = shutil.which("anki")
     if on_path:
@@ -41,11 +46,18 @@ def find_anki_command(override: str = "") -> list[str] | None:
             if candidate.is_file():
                 return [str(candidate)]
     elif _is_macos():
-        mac_bin = Path("/Applications/Anki.app/Contents/MacOS/anki")
-        if mac_bin.is_file():
-            return [str(mac_bin)]
-        if Path("/Applications/Anki.app").exists():
-            return ["open", "-a", "Anki"]
+        app_bundles = (
+            Path("/Applications/Anki.app"),
+            Path.home() / "Applications" / "Anki.app",
+        )
+        for app_bundle in app_bundles:
+            if app_bundle.is_dir():
+                if shutil.which("open") or Path("/usr/bin/open").is_file():
+                    return ["open", "-a", str(app_bundle)]
+                for exe_name in ("Anki", "anki", "launcher"):
+                    mac_bin = app_bundle / "Contents" / "MacOS" / exe_name
+                    if mac_bin.is_file():
+                        return [str(mac_bin)]
 
     return None
 

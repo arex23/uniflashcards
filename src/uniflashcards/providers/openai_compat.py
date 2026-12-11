@@ -148,9 +148,13 @@ class OpenAICompatProvider:
         provider_name: str = "openai_compat",
         on_fallback: FallbackCallback | None = None,
         on_retry: RetryCallback | None = None,
+        language: str = "English",
+        include_tags: bool = True,
     ) -> None:
         self.config = config
         self.provider_name = provider_name
+        self._language = language.strip() or "English"
+        self._include_tags = include_tags
         self._rate_limiter = rate_limiter if rate_limiter is not None else RateLimiter(0)
         self._on_retry = on_retry
         self._model_chain = ModelChain(
@@ -304,6 +308,8 @@ class OpenAICompatProvider:
             total_pages=chunk.total_pages,
             previous_questions=previous_questions,
             include_json_schema_instructions=True,
+            language=self._language,
+            include_tags=self._include_tags,
         )
         user_content = self._build_user_content(
             pdf_path=pdf_path,

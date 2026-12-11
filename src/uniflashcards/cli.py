@@ -119,6 +119,7 @@ def _print_run_header(resolved: ResolvedRunConfig, *, title: str, is_render: boo
             else resolved.provider.input_mode
         )
         grid.add_row("Provider", f"{resolved.provider_name} / {model_display} ({mode_desc})")
+        grid.add_row("Language", resolved.language)
         grid.add_row("Preset", resolved.preset)
         grid.add_row("Chunk Size", f"{resolved.provider.max_pages_per_chunk} pages")
         grid.add_row("Thinking", "enabled" if resolved.provider.thinking else "disabled")
@@ -135,6 +136,8 @@ def _print_run_header(resolved: ResolvedRunConfig, *, title: str, is_render: boo
         flags.append("force")
     if not resolved.embed_visual_slides:
         flags.append("no-images")
+    if not resolved.include_tags:
+        flags.append("no-tags")
     if not is_render and resolved.provider.fallback_on_transient and resolved.provider.fallback_models:
         flags.append("fallback-on-transient")
     if flags:
@@ -444,6 +447,8 @@ def _execute_course(
     out_dir: Path | None = None,
     deck: str | None = None,
     flat_deck: bool | None = None,
+    language: str | None = None,
+    include_tags: bool | None = None,
     preset: str | None = None,
     chunk_size: int | None = None,
     image_dpi: int | None = None,
@@ -487,6 +492,8 @@ def _execute_course(
             out_dir=out_dir,
             deck=deck,
             deck_mode=deck_mode_override,
+            language=language,
+            include_tags=include_tags,
             preset=preset,
             chunk_size=chunk_size,
             image_dpi=image_dpi,
@@ -552,6 +559,21 @@ def init_cmd(
         str,
         typer.Option("--attachments-dir", help="Per-course attachments subfolder name."),
     ] = "attachments",
+    language: Annotated[
+        str,
+        typer.Option(
+            "--language",
+            "-l",
+            help="Card language (e.g. 'English', 'Italian', 'Spanish', or 'auto' to match slides).",
+        ),
+    ] = "English",
+    include_tags: Annotated[
+        bool,
+        typer.Option(
+            "--tags/--no-tags",
+            help="Include or omit tags on generated flashcards.",
+        ),
+    ] = True,
     anki_url: Annotated[
         str,
         typer.Option("--anki-url", help="AnkiConnect HTTP URL."),
@@ -585,6 +607,8 @@ def init_cmd(
     input_root_val = input_root or ""
     output_root_val = output_root or ""
     attachments_val = attachments_dir
+    language_val = language.strip() or "English"
+    include_tags_val = include_tags
     anki_url_val = anki_url
     note_type_val = note_type
     default_provider = provider
@@ -615,6 +639,14 @@ def init_cmd(
         attachments_val = typer.prompt(
             "Per-course attachments subfolder name",
             default=attachments_val,
+        )
+        language_val = typer.prompt(
+            "Card language (e.g. English, Italian, Spanish, or 'auto' to match slides)",
+            default=language_val,
+        )
+        include_tags_val = typer.confirm(
+            "Include tags on generated flashcards?",
+            default=include_tags_val,
         )
         anki_url_val = typer.prompt("AnkiConnect URL", default=anki_url_val)
         note_type_val = typer.prompt("Default Anki note type", default=note_type_val)
@@ -647,6 +679,8 @@ def init_cmd(
             input_root=input_root_val,
             output_root=output_root_val,
             attachments_dir=attachments_val,
+            language=language_val,
+            include_tags=include_tags_val,
             default_provider=default_provider,
             model=default_model,
             concurrency=max(1, concurrency),
@@ -759,6 +793,21 @@ def run_cmd(
             help="Use flat Course deck + lesson tags, or Course::Lesson subdecks.",
         ),
     ] = None,
+    language: Annotated[
+        Optional[str],
+        typer.Option(
+            "--language",
+            "-l",
+            help="Language for generated flashcards (e.g. 'English', 'Italian', 'Spanish', or 'auto' to match slides).",
+        ),
+    ] = None,
+    tags: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--tags/--no-tags",
+            help="Include or omit tags on generated flashcards.",
+        ),
+    ] = None,
     preset: Annotated[
         Optional[str],
         typer.Option("--preset", help="Prompt preset name or path to prompt file."),
@@ -848,6 +897,8 @@ def run_cmd(
         out_dir=out_dir,
         deck=deck,
         flat_deck=flat_deck,
+        language=language,
+        include_tags=tags,
         preset=preset,
         chunk_size=chunk_size,
         image_dpi=image_dpi,
@@ -993,6 +1044,13 @@ def render_cmd(
             help="Use flat Course deck + lesson tags, or Course::Lesson subdecks.",
         ),
     ] = None,
+    tags: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--tags/--no-tags",
+            help="Include or omit tags when re-rendering .md files from cache.",
+        ),
+    ] = None,
     images: Annotated[
         Optional[bool],
         typer.Option(
@@ -1047,6 +1105,7 @@ def render_cmd(
         out_dir=out_dir,
         deck=deck,
         flat_deck=flat_deck,
+        include_tags=tags,
         images=images,
         dry_run=dry_run,
         sync=sync,
@@ -1118,6 +1177,8 @@ def profiles_cmd(
     console.print(f"[bold]Input root:[/bold] {app_cfg.general.input_root or '(not set)'}")
     console.print(f"[bold]Output root:[/bold] {app_cfg.general.output_root or '(not set)'}")
     console.print(f"[bold]Attachments dir:[/bold] {app_cfg.general.attachments_dir}")
+    console.print(f"[bold]Default language:[/bold] {app_cfg.general.language}")
+    console.print(f"[bold]Tags:[/bold] {'enabled' if app_cfg.general.include_tags else 'disabled'}")
     console.print(f"[bold]AnkiConnect URL:[/bold] {app_cfg.general.anki_connect_url}")
     console.print(f"[bold]Auto-sync:[/bold] {'enabled' if app_cfg.general.auto_sync else 'disabled'}")
 
@@ -1126,6 +1187,7 @@ def profiles_cmd(
     prof_table.add_column("Input Dir")
     prof_table.add_column("Output Subdir")
     prof_table.add_column("Deck")
+    prof_table.add_column("Language")
     prof_table.add_column("Preset")
     prof_table.add_column("Provider / Model")
 
@@ -1139,11 +1201,17 @@ def profiles_cmd(
                 if app_cfg.general.output_root.strip()
                 else "(unset)"
             )
+            lang_label = prof.language or "(default)"
+            if prof.include_tags is False:
+                lang_label = f"{lang_label} [no-tags]"
+            elif prof.include_tags is True:
+                lang_label = f"{lang_label} [tags]"
             prof_table.add_row(
                 name,
                 prof.input_dir or (f"(under {app_cfg.general.input_root})" if app_cfg.general.input_root else "(unset)"),
                 prof.output_subdir or default_out,
                 prof.deck or "(from folder)",
+                lang_label,
                 prof.preset,
                 prov_label,
             )

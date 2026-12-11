@@ -64,6 +64,8 @@ def _make_run_config(
         attachments_dir=output_dir / "attachments",
         deck="Genetics",
         deck_mode=deck_mode,  # type: ignore[arg-type]
+        language="English",
+        include_tags=True,
         preset="default",
         provider_name="mock",
         provider=ProviderConfig(model="mock-model", max_pages_per_chunk=20),

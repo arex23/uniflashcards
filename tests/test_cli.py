@@ -261,6 +261,44 @@ def test_launcher_anki_detection_and_launch(monkeypatch: pytest.MonkeyPatch) -> 
     assert launch_anki() is False
 
 
+def test_launcher_macos_app_bundle_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uniflashcards.launcher as launcher_mod
+
+    monkeypatch.setattr(launcher_mod, "_is_windows", lambda: False)
+    monkeypatch.setattr(launcher_mod, "_is_macos", lambda: True)
+    monkeypatch.setattr(launcher_mod.shutil, "which", lambda name: "/usr/bin/open" if name == "open" else None)
+
+    home_apps = tmp_path / "home" / "Applications" / "Anki.app"
+    home_apps.mkdir(parents=True)
+    monkeypatch.setattr(launcher_mod.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+
+    # Mock Path.is_dir so /Applications/Anki.app isn't picked unless tested, and ~/Applications/Anki.app is detected
+    real_is_dir = Path.is_dir
+
+    def fake_is_dir(self: Path) -> bool:
+        if str(self) == "/Applications/Anki.app":
+            return False
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    assert find_anki_command() == ["open", "-a", str(home_apps)]
+
+    # System /Applications/Anki.app takes precedence when present
+    def fake_is_dir_sys(self: Path) -> bool:
+        if str(self) == "/Applications/Anki.app":
+            return True
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir_sys)
+    assert find_anki_command() == ["open", "-a", "/Applications/Anki.app"]
+
+    # Explicit anki_cmd = "/Applications/Anki.app" wraps with `open -a` instead of failing to exec directory
+    assert find_anki_command("/Applications/Anki.app") == ["open", "-a", "/Applications/Anki.app"]
+
+
 def test_cli_requires_explicit_target_and_handles_auto_sync_and_no_sync(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -458,7 +496,7 @@ def test_cli_fallback_models_flag_and_truncated_error_summary(
 
     captured: list[tuple[list[str], bool]] = []
 
-    def fake_create_provider(name, cfg, rate_limiter=None, on_fallback=None, on_retry=None):  # type: ignore[no-untyped-def]
+    def fake_create_provider(name, cfg, rate_limiter=None, on_fallback=None, on_retry=None, **kw):  # type: ignore[no-untyped-def]
         captured.append((list(cfg.fallback_models), cfg.fallback_on_transient))
         raise RuntimeError("Quota error: " + ("detail " * 40))
 
@@ -531,7 +569,7 @@ image_dpi = 96
         def generate_cards_for_chunk(self, *, pdf_path, chunk, system_prompt, previous_questions):  # type: ignore[no-untyped-def]
             return [Flashcard(front="Q?", back="A", slide_page=1)]
 
-    def fake_create_provider(name, cfg, rate_limiter=None, on_fallback=None, on_retry=None):  # type: ignore[no-untyped-def]
+    def fake_create_provider(name, cfg, rate_limiter=None, on_fallback=None, on_retry=None, **kw):  # type: ignore[no-untyped-def]
         seen_cfgs.append((cfg.thinking, cfg.image_dpi))
         return _FakeProvider()
 
@@ -578,3 +616,121 @@ image_dpi = 96
     assert "120 DPI" in res_on.output
     assert "enabled" in res_on.output
     assert seen_cfgs == [(False, 96), (True, 120)]
+
+
+def test_cli_init_run_and_render_language_and_no_tags_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uniflashcards.config import load_config
+
+    cfg_file = tmp_path / "cfg" / "config.toml"
+    cache_dir = tmp_path / "cache"
+    in_dir = tmp_path / "slides"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    _make_pdf(in_dir / "01_Intro.pdf", pages=2)
+    monkeypatch.setenv("UNIFLASHCARDS_CACHE_DIR", str(cache_dir))
+
+    res_init = runner.invoke(
+        app,
+        [
+            "init",
+            "--non-interactive",
+            "--config",
+            str(cfg_file),
+            "--output-root",
+            str(out_dir),
+            "--language",
+            "Italian",
+            "--no-tags",
+        ],
+    )
+    assert res_init.exit_code == 0
+    loaded_cfg, _ = load_config(cfg_file)
+    assert loaded_cfg.general.language == "Italian"
+    assert loaded_cfg.general.include_tags is False
+
+    seen_calls: list[tuple[str, bool, str]] = []
+
+    class _FakeProvider:
+        provider_name = "gemini"
+        model_name = "gemini-3.5-flash-lite"
+
+        def generate_cards_for_chunk(self, *, pdf_path, chunk, system_prompt, previous_questions):  # type: ignore[no-untyped-def]
+            seen_calls[-1] = (seen_calls[-1][0], seen_calls[-1][1], system_prompt)
+            return [
+                Flashcard(
+                    front="Domanda?",
+                    back="Risposta.",
+                    slide_page=1,
+                    tags=["corso"],
+                )
+            ]
+
+    def fake_create_provider(name, cfg, rate_limiter=None, on_fallback=None, on_retry=None, **kw):  # type: ignore[no-untyped-def]
+        seen_calls.append((str(kw.get("language", "")), bool(kw.get("include_tags", True)), ""))
+        return _FakeProvider()
+
+    monkeypatch.setattr("uniflashcards.pipeline.create_provider", fake_create_provider)
+
+    res_run = runner.invoke(
+        app,
+        [
+            "run",
+            str(in_dir),
+            "--config",
+            str(cfg_file),
+            "--out-dir",
+            str(out_dir),
+            "--language",
+            "Spanish",
+            "--no-tags",
+            "--no-sync",
+        ],
+    )
+    assert res_run.exit_code == 0
+    assert "Spanish" in res_run.output
+    assert "no-tags" in res_run.output
+    assert seen_calls[0][0] == "Spanish"
+    assert seen_calls[0][1] is False
+    assert "Spanish" in seen_calls[0][2]
+
+    md_path = out_dir / "01_Intro.md"
+    assert "tags:" not in md_path.read_text(encoding="utf-8")
+    assert "Tags:" not in md_path.read_text(encoding="utf-8")
+
+    # `render --tags` restores tags from cached LectureDeck without calling provider
+    res_render_tags = runner.invoke(
+        app,
+        [
+            "render",
+            str(in_dir),
+            "--config",
+            str(cfg_file),
+            "--out-dir",
+            str(out_dir),
+            "--tags",
+        ],
+    )
+    assert res_render_tags.exit_code == 0
+    assert "Tags: corso" in md_path.read_text(encoding="utf-8")
+    assert len(seen_calls) == 1
+
+    # `render --no-tags` omits tags again
+    res_render_no_tags = runner.invoke(
+        app,
+        [
+            "render",
+            str(in_dir),
+            "--config",
+            str(cfg_file),
+            "--out-dir",
+            str(out_dir),
+            "--no-tags",
+        ],
+    )
+    assert res_render_no_tags.exit_code == 0
+    assert "Tags:" not in md_path.read_text(encoding="utf-8")
+    assert "tags:" not in md_path.read_text(encoding="utf-8")
+

@@ -192,7 +192,11 @@ def discover_markdown_files(target_path: Path) -> list[Path]:
         return [target_path]
     if target_path.is_dir():
         return sorted(
-            (p for p in target_path.iterdir() if p.is_file() and p.suffix.lower() == ".md"),
+            (
+                p
+                for p in target_path.iterdir()
+                if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".md"
+            ),
             key=lambda p: p.name.lower(),
         )
     raise FileNotFoundError(f"Sync target is neither a file nor directory: {target_path}")
